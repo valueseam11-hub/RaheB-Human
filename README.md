@@ -134,3 +134,9 @@ Visual Attestation adds evidence-first human review for AI interpretations of vi
 Core policy module: raheb_human/core/visual_attestation.py. Tests: python -m unittest discover -s tests -p 'test_visual_attestation.py' -v.
 
 This is a tested-policy target, not a production visual inspection system. Media ingestion/storage, reviewer authentication, durable API, calibrated uncertainty, operational stop integration and validated training pipelines are not implemented. Synthetic evidence only. See docs/VISUAL_ATTESTATION_V0.1.md.
+
+## Public positioning and Professional Academy
+
+RaheB Human's public mission, member value proposition, proposed Human-in-the-Loop Professional AI Oversight credential, partner programme, workforce commitments and international learning strategy are documented in [docs/RAHEB_HUMAN_PUBLIC_POSITIONING_AND_ACADEMY.md](docs/RAHEB_HUMAN_PUBLIC_POSITIONING_AND_ACADEMY.md).
+
+The credential described there is proposed and is not represented as externally accredited. Course completion alone is not treated as proof of competence. The public website describes the intended learning and product direction; it does not mean registration, personal-data ingestion, production AI execution or every course is already live.
