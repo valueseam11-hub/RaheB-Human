@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS account_email_outbox (
     id TEXT PRIMARY KEY,
     recipient TEXT NOT NULL,
     encrypted_payload TEXT NOT NULL,
+    token_digest TEXT NOT NULL,
     purpose TEXT NOT NULL CHECK (purpose IN ('password_reset','email_verification')),
     created_at TEXT NOT NULL,
     available_at TEXT NOT NULL,
