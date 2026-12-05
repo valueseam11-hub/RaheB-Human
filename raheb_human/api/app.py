@@ -99,20 +99,10 @@ def session_token_digest(token: str) -> str:
     return hmac.new(SESSION_PEPPER.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 def init_db():
-    with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,created_at TEXT NOT NULL,disabled INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS consent(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,purpose TEXT NOT NULL,granted INTEGER NOT NULL,document_version TEXT NOT NULL,document_hash TEXT NOT NULL,recorded_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS representatives(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,label TEXT NOT NULL,profession TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,ai_disclosure TEXT NOT NULL,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,representative_id TEXT NOT NULL REFERENCES representatives(id) ON DELETE CASCADE,title TEXT NOT NULL,source_type TEXT NOT NULL,source_origin TEXT NOT NULL,content TEXT NOT NULL,content_digest TEXT NOT NULL,data_scope TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,reviewed_at TEXT);
-        CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,representative_id TEXT NOT NULL REFERENCES representatives(id) ON DELETE CASCADE,task_type TEXT NOT NULL,request_text TEXT NOT NULL,draft_json TEXT NOT NULL,source_ids_json TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,reviewed_at TEXT,review_note TEXT);
-        CREATE TABLE IF NOT EXISTS evidence(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,event_type TEXT NOT NULL,subject_id TEXT NOT NULL,payload_json TEXT NOT NULL,occurred_at TEXT NOT NULL,previous_digest TEXT NOT NULL,record_digest TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-        CREATE INDEX IF NOT EXISTS idx_knowledge_owner_state ON knowledge(owner_id,state);
-        CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id,created_at);
-        CREATE INDEX IF NOT EXISTS idx_evidence_owner_seq ON evidence(owner_id,seq);
-        """)
+    """Explicit schema migration entry point; never called automatically in production."""
+    from .migrations import apply_migrations
+    return apply_migrations()
+
 
 def audit(con,owner_id,event,subject,payload):
     row=con.execute("SELECT record_digest FROM evidence WHERE owner_id=? ORDER BY seq DESC LIMIT 1",(owner_id,)).fetchone()
@@ -132,16 +122,32 @@ def verify_evidence(con,owner_id):
     return True
 
 def password_hash(password,salt=None):
-    salt=salt or secrets.token_bytes(16);derived=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,310000)
-    return "pbkdf2_sha256$310000$" + salt.hex() + "$" + derived.hex()
+    """Use Argon2id when installed; retain PBKDF2 verification for legacy hashes."""
+    salt=salt or secrets.token_bytes(16)
+    try:
+        from argon2 import PasswordHasher
+        from argon2.low_level import Type
+        hasher=PasswordHasher(time_cost=3,memory_cost=65536,parallelism=2,hash_len=32,salt_len=16)
+        return hasher.hash(password)
+    except ImportError:
+        derived=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,600000)
+        return "pbkdf2_sha256$600000$" + salt.hex() + "$" + derived.hex()
 
 def password_matches(password,stored):
     try:
+        if stored.startswith("$argon2"):
+            from argon2 import PasswordHasher
+            from argon2.exceptions import VerifyMismatchError, VerificationError
+            try:
+                PasswordHasher().verify(stored,password)
+                return True
+            except (VerifyMismatchError,VerificationError):
+                return False
         algorithm,rounds,salt_hex,expected=stored.split("$")
-        if algorithm!="pbkdf2_sha256" or int(rounds)!=310000:return False
+        if algorithm!="pbkdf2_sha256" or int(rounds) not in {310000,600000}:return False
         actual=hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt_hex),int(rounds)).hex()
         return hmac.compare_digest(actual,expected)
-    except (ValueError,TypeError):return False
+    except (ValueError,TypeError,ImportError):return False
 
 def legal_status():
     agreement=AGREEMENT_PATH.is_file();privacy=PRIVACY_PATH.is_file()
@@ -176,7 +182,12 @@ class ReviewIn(BaseModel):
     note:str=Field(default="",max_length=1000)
 
 @app.on_event("startup")
-def startup():init_db()
+def startup():
+    if DATABASE_URL:
+        from .migrations import assert_schema_current
+        assert_schema_current()
+    else:
+        init_db()
 
 @app.get("/api/health")
 def health():
@@ -189,12 +200,43 @@ def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an 
 def get_legal_status():return legal_status()
 @app.post("/api/auth/register",status_code=403)
 def register(_:RegisterIn):raise HTTPException(status_code=403,detail="Account creation is disabled until the approved service agreement and privacy notice are published and reviewed.")
+AUTH_WINDOW=timedelta(minutes=15)
+AUTH_MAX_ATTEMPTS=8
+
+def _auth_bucket_key(email:str,request:Request)->str:
+    forwarded=request.headers.get("x-forwarded-for","").split(",",1)[0].strip()
+    client_ip=request.client.host if request.client else "unknown"
+    ip=forwarded if forwarded and os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1" else client_ip
+    raw=f"{email.strip().lower()}|{ip}"
+    return hmac.new(SESSION_PEPPER.encode(),raw.encode(),hashlib.sha256).hexdigest()
+
+def _check_auth_rate_limit(con,bucket_key:str)->None:
+    now=utcnow()
+    row=con.execute("SELECT window_started_at,attempts FROM auth_rate_limits WHERE bucket_key=?",(bucket_key,)).fetchone()
+    if row and datetime.fromisoformat(row["window_started_at"])+AUTH_WINDOW>now and int(row["attempts"])>=AUTH_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
+
+def _record_auth_failure(con,bucket_key:str)->None:
+    now=iso_now()
+    con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
+                   ON CONFLICT(bucket_key) DO UPDATE SET
+                   window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
+                   attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END""",
+                (bucket_key,now, (utcnow()-AUTH_WINDOW).isoformat(),(utcnow()-AUTH_WINDOW).isoformat()))
+
 @app.post("/api/auth/login")
-def login(body:LoginIn,response:Response):
+def login(body:LoginIn,request:Request,response:Response):
+    email=body.email.strip().lower()
+    bucket=_auth_bucket_key(email,request)
     with db() as con:
-        row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(body.email.strip().lower(),)).fetchone()
-        if not row or not password_matches(body.password,row["password_hash"]):raise HTTPException(status_code=401,detail="Email or password is incorrect")
+        _check_auth_rate_limit(con,bucket)
+        row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
+        if not row or not password_matches(body.password,row["password_hash"]):
+            _record_auth_failure(con,bucket)
+            raise HTTPException(status_code=401,detail="Email or password is incorrect")
+        con.execute("DELETE FROM auth_rate_limits WHERE bucket_key=?",(bucket,))
         token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
+        con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
         con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
     return {"authenticated":True,"user":{"id":row["id"],"email":row["email"]},"expires_at":expires.isoformat()}
