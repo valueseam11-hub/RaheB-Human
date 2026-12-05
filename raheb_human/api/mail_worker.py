@@ -64,7 +64,7 @@ def claim_one():
                SET locked_until=?,lock_token=?
                WHERE id=? AND sent_at IS NULL AND failed_at IS NULL
                  AND (locked_until IS NULL OR locked_until<=?)
-               RETURNING id,recipient,encrypted_payload,purpose,attempts""",
+               RETURNING id,recipient,encrypted_payload,purpose,attempts,lock_token""",
             (lease_until, lock_token, row["id"], now_text),
         ).fetchone()
         if not claimed:
