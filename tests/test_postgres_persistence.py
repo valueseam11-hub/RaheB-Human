@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from raheb_human.api import app as api
 
 
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "PostgreSQL service is not configured for this test run")
 class PostgreSQLPersistenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -91,6 +92,7 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             with api.db() as con:
                 for table in ("sessions", "evidence", "tasks", "knowledge", "representatives", "consent", "users"):
                     con.execute(f"DELETE FROM {table}")
+        api.DATABASE_URL = cls.original_database_url
 
 
 if __name__ == "__main__":
