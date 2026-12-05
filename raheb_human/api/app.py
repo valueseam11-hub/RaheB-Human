@@ -379,16 +379,22 @@ def _queue_password_reset_email(con,recipient: str,raw_token: str,token_digest: 
 def request_password_reset(body:PasswordResetRequestIn,request:Request):
     email=body.email.strip().lower()
     buckets=_auth_bucket_keys('password-reset:'+email,request)
+    try:
+        _mail_encryption_key()
+        mail_encryption_ready=True
+    except Exception:
+        mail_encryption_ready=False
     with db() as con:
         blocked=_reserve_auth_attempts(con,buckets)
         if not blocked:
             row=con.execute('SELECT id,email FROM users WHERE email=? AND disabled=0 AND id NOT LIKE ?', (email,'demo-%')).fetchone()
-            configured=len(ACCOUNT_TOKEN_PEPPER)>=32 and all(os.environ.get(k) for k in ('RAHEB_MAIL_ENCRYPTION_KEY','RAHEB_SMTP_HOST','RAHEB_SMTP_USERNAME','RAHEB_SMTP_PASSWORD','RAHEB_EMAIL_FROM','RAHEB_PASSWORD_RESET_URL'))
+            configured=len(ACCOUNT_TOKEN_PEPPER)>=32 and mail_encryption_ready and all(os.environ.get(k) for k in ('RAHEB_SMTP_HOST','RAHEB_SMTP_USERNAME','RAHEB_SMTP_PASSWORD','RAHEB_EMAIL_FROM','RAHEB_PASSWORD_RESET_URL'))
             if row and configured:
                 from .account_tokens import create_account_token
                 raw_token,token_digest,expires=create_account_token('password_reset',ACCOUNT_TOKEN_PEPPER)
                 now=iso_now()
                 con.execute('UPDATE account_action_tokens SET invalidated_at=? WHERE user_id=? AND purpose=? AND consumed_at IS NULL AND invalidated_at IS NULL',(now,row['id'],'password_reset'))
+                con.execute("UPDATE account_email_outbox SET failed_at=?,recipient='',encrypted_payload='',locked_until=NULL,lock_token=NULL,last_error='superseded' WHERE token_digest IN (SELECT token_digest FROM account_action_tokens WHERE user_id=? AND purpose='password_reset' AND invalidated_at=?) AND sent_at IS NULL AND failed_at IS NULL",(now,row['id'],now))
                 con.execute('INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)',(token_digest,row['id'],'password_reset',expires.isoformat(),now))
                 _queue_password_reset_email(con,row['email'],raw_token,token_digest)
         con.execute('DELETE FROM auth_rate_limits WHERE window_started_at<?',((utcnow()-timedelta(days=1)).isoformat(),))
