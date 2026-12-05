@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from fastapi.testclient import TestClient
 from raheb_human.api import app as api
@@ -83,6 +84,94 @@ class WebApplicationTests(unittest.TestCase):
         with api.db() as con:
             columns={row['name'] for row in con.execute('PRAGMA table_info(account_action_tokens)').fetchall()}
         self.assertTrue({'token_digest','user_id','purpose','expires_at','consumed_at','invalidated_at'}.issubset(columns))
+
+    def _create_password_reset_user(self,email="reset@example.test"):
+        user_id="user-reset-test"
+        with api.db() as con:
+            con.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)",
+                        (user_id,email,api.password_hash("old-password-long-enough"),api.iso_now()))
+            con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                        (api.session_token_digest("existing-session"),user_id,
+                         (api.utcnow()+api.SESSION_TTL).isoformat(),api.iso_now()))
+        return user_id
+
+    def test_password_reset_request_is_generic_for_unknown_and_existing_accounts(self):
+        api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
+        for key,value in {
+            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
+            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
+            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
+        }.items():
+            with patch.dict("os.environ",{key:value}):
+                pass
+        with patch.dict("os.environ",{
+            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
+            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
+            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
+        }):
+            self._create_password_reset_user()
+            sent=[]
+            with patch.object(api,"_send_password_reset_email",side_effect=lambda email,token:sent.append((email,token))):
+                known=self.client.post("/api/auth/password-reset/request",json={"email":"reset@example.test"})
+                unknown=self.client.post("/api/auth/password-reset/request",json={"email":"missing@example.test"})
+                for task in known.background: task()
+        self.assertEqual(known.status_code,202)
+        self.assertEqual(unknown.status_code,202)
+        self.assertEqual(known.json(),unknown.json())
+        self.assertEqual(len(sent),1)
+        self.assertEqual(sent[0][0],"reset@example.test")
+        self.assertNotIn(sent[0][1],str(api.db))
+
+    def test_password_reset_consumes_token_changes_password_and_revokes_sessions(self):
+        from raheb_human.api.account_tokens import create_account_token
+        api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
+        user_id=self._create_password_reset_user()
+        raw,digest,expires=create_account_token("password_reset",api.ACCOUNT_TOKEN_PEPPER)
+        with api.db() as con:
+            con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",
+                        (digest,user_id,"password_reset",expires.isoformat(),api.iso_now()))
+        result=self.client.post("/api/auth/password-reset/complete",json={
+            "token":raw,"password":"new-password-long-enough"
+        })
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertTrue(result.json()["sessions_revoked"])
+        with api.db() as con:
+            sessions=con.execute("SELECT COUNT(*) AS n FROM sessions WHERE user_id=?",(user_id,)).fetchone()["n"]
+        self.assertEqual(sessions,0)
+        with api.db() as con:
+            row=con.execute("SELECT password_hash FROM users WHERE id=?",(user_id,)).fetchone()
+        self.assertTrue(api.password_matches("new-password-long-enough",row["password_hash"]))
+        self.assertFalse(api.password_matches("old-password-long-enough",row["password_hash"]))
+        replay=self.client.post("/api/auth/password-reset/complete",json={
+            "token":raw,"password":"another-password-long-enough"
+        })
+        self.assertEqual(replay.status_code,400)
+
+    def test_password_reset_request_invalidates_previous_unconsumed_token(self):
+        from raheb_human.api.account_tokens import create_account_token
+        api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
+        user_id=self._create_password_reset_user()
+        old_raw,old_digest,old_expiry=create_account_token("password_reset",api.ACCOUNT_TOKEN_PEPPER)
+        with api.db() as con:
+            con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",
+                        (old_digest,user_id,"password_reset",old_expiry.isoformat(),api.iso_now()))
+        with patch.dict("os.environ",{
+            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
+            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
+            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
+        }):
+            sent=[]
+            with patch.object(api,"_send_password_reset_email",side_effect=lambda email,token:sent.append(token)):
+                response=self.client.post("/api/auth/password-reset/request",json={"email":"reset@example.test"})
+        self.assertEqual(response.status_code,202)
+        self.assertEqual(len(sent),1)
+        with api.db() as con:
+            old=con.execute("SELECT invalidated_at FROM account_action_tokens WHERE token_digest=?",(old_digest,)).fetchone()
+        self.assertIsNotNone(old["invalidated_at"])
+        replay=self.client.post("/api/auth/password-reset/complete",json={
+            "token":old_raw,"password":"another-password-long-enough"
+        })
+        self.assertEqual(replay.status_code,400)
 
     def test_login_rate_limit_persists_failed_attempts(self):
         for attempt in range(api.AUTH_MAX_ATTEMPTS):
