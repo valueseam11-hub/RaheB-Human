@@ -12,12 +12,12 @@ from fastapi.testclient import TestClient
 from raheb_human.api import app as api
 
 
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Requires the dedicated PostgreSQL CI service")
 class PostgreSQLPersistenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        dsn = os.environ.get("TEST_DATABASE_URL")
-        if not dsn:
-            raise RuntimeError("TEST_DATABASE_URL is required for PostgreSQL integration tests")
+        cls.original_database_url = api.DATABASE_URL
+        dsn = os.environ["TEST_DATABASE_URL"]
         api.DATABASE_URL = dsn
         api.init_db()
 
@@ -90,6 +90,7 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             with api.db() as con:
                 for table in ("sessions", "evidence", "tasks", "knowledge", "representatives", "consent", "users"):
                     con.execute(f"DELETE FROM {table}")
+        api.DATABASE_URL = cls.original_database_url
 
 
 if __name__ == "__main__":
