@@ -114,6 +114,7 @@ class WebApplicationTests(unittest.TestCase):
             with patch.object(api,"_send_password_reset_email",side_effect=lambda email,token:sent.append((email,token))):
                 known=self.client.post("/api/auth/password-reset/request",json={"email":"reset@example.test"})
                 unknown=self.client.post("/api/auth/password-reset/request",json={"email":"missing@example.test"})
+                for task in known.background: task()
         self.assertEqual(known.status_code,202)
         self.assertEqual(unknown.status_code,202)
         self.assertEqual(known.json(),unknown.json())
