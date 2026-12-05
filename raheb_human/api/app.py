@@ -1,8 +1,9 @@
 """RaheB Human web/API application. Development reference; not production-hardened."""
 from __future__ import annotations
-import hashlib,hmac,ipaddress,json,os,secrets,sqlite3
+import hashlib,hmac,ipaddress,json,os,secrets,sqlite3,ssl,smtplib
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,6 +23,7 @@ COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
 AGREEMENT_PATH=Path(os.environ.get("RAHEB_AGREEMENT_PATH",APP_ROOT/"legal"/"service-agreement.md"))
 PRIVACY_PATH=Path(os.environ.get("RAHEB_PRIVACY_PATH",APP_ROOT/"legal"/"privacy-notice.md"))
 SESSION_PEPPER=os.environ.get("RAHEB_SESSION_PEPPER","development-only-change-before-deployment")
+ACCOUNT_TOKEN_PEPPER=os.environ.get("RAHEB_ACCOUNT_TOKEN_PEPPER","")
 RAHEB_ENV=os.environ.get("RAHEB_ENV",os.environ.get("RAILWAY_ENVIRONMENT_NAME","development")).strip().lower()
 PRODUCTION_CONFIGURED=(
     SESSION_PEPPER!="development-only-change-before-deployment"
@@ -197,6 +199,11 @@ class RegisterIn(BaseModel):
 class LoginIn(BaseModel):
     email:str
     password:str
+class PasswordResetRequestIn(BaseModel):
+    email:str=Field(min_length=5,max_length=254)
+class PasswordResetCompleteIn(BaseModel):
+    token:str=Field(min_length=20,max_length=256)
+    password:str=Field(min_length=12,max_length=128)
 class RepresentativeIn(BaseModel):
     label:str=Field(min_length=2,max_length=80)
     profession:str=Field(min_length=2,max_length=100)
@@ -311,6 +318,90 @@ def login(body:LoginIn,request:Request,response:Response):
         raise HTTPException(status_code=401,detail="Email or password is incorrect")
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
     return {"authenticated":True,"user":authenticated_user,"expires_at":expires.isoformat()}
+
+PASSWORD_RESET_RESPONSE={"message":"If an eligible account exists, password-reset instructions will be sent."}
+
+def _send_password_reset_email(recipient: str, raw_token: str) -> None:
+    """Deliver a reset link only through explicitly configured authenticated STARTTLS SMTP."""
+    host=os.environ.get("RAHEB_SMTP_HOST","").strip()
+    port_text=os.environ.get("RAHEB_SMTP_PORT","587").strip()
+    username=os.environ.get("RAHEB_SMTP_USERNAME","")
+    password=os.environ.get("RAHEB_SMTP_PASSWORD","")
+    sender=os.environ.get("RAHEB_EMAIL_FROM","").strip()
+    base=os.environ.get("RAHEB_PASSWORD_RESET_URL","").strip()
+    if not all((host,username,password,sender,base)):
+        raise RuntimeError("Password-reset email delivery is not configured.")
+    from urllib.parse import urlsplit, urlencode
+    parsed=urlsplit(base)
+    if parsed.scheme!="https" or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise RuntimeError("Password reset URL must be a fixed HTTPS origin/path without credentials, query or fragment.")
+    try:
+        port=int(port_text)
+    except ValueError as exc:
+        raise RuntimeError("Invalid SMTP port.") from exc
+    if not 1<=port<=65535:
+        raise RuntimeError("Invalid SMTP port.")
+    link=base+("&" if "?" in base else "?")+urlencode({"token":raw_token})
+    message=EmailMessage()
+    message["Subject"]="Reset your RaheB Human password"
+    message["From"]=sender
+    message["To"]=recipient
+    message.set_content("A password reset was requested for your RaheB Human account. Use this one-time link within 30 minutes:\n\n"+link+"\n\nIf you did not request this, ignore this message.")
+    with smtplib.SMTP(host,port,timeout=10) as smtp:
+        smtp.ehlo()
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
+        smtp.login(username,password)
+        smtp.send_message(message)
+
+@app.post("/api/auth/password-reset/request",status_code=202)
+def request_password_reset(body:PasswordResetRequestIn,request:Request):
+    email=body.email.strip().lower()
+    buckets=_auth_bucket_keys("password-reset:"+email,request)
+    raw_token=None
+    recipient=None
+    blocked=False
+    with db() as con:
+        blocked=_reserve_auth_attempts(con,buckets)
+        if not blocked:
+            row=con.execute("SELECT id,email FROM users WHERE email=? AND disabled=0 AND id NOT LIKE ?",(email,"demo-%")).fetchone()
+            configured=len(ACCOUNT_TOKEN_PEPPER)>=32 and all(os.environ.get(k) for k in (
+                "RAHEB_SMTP_HOST","RAHEB_SMTP_USERNAME","RAHEB_SMTP_PASSWORD","RAHEB_EMAIL_FROM","RAHEB_PASSWORD_RESET_URL"
+            ))
+            if row and configured:
+                from .account_tokens import create_account_token
+                raw_token,token_digest,expires=create_account_token("password_reset",ACCOUNT_TOKEN_PEPPER)
+                recipient=row["email"]
+                now=iso_now()
+                con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE user_id=? AND purpose=? AND consumed_at IS NULL AND invalidated_at IS NULL",(now,row["id"],"password_reset"))
+                con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",(token_digest,row["id"],"password_reset",expires.isoformat(),now))
+        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",((utcnow()-timedelta(days=1)).isoformat(),))
+    if raw_token and recipient:
+        try:
+            _send_password_reset_email(recipient,raw_token)
+        except Exception:
+            from .account_tokens import account_token_digest
+            with db() as con:
+                con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE token_digest=? AND consumed_at IS NULL",(iso_now(),account_token_digest(raw_token,"password_reset",ACCOUNT_TOKEN_PEPPER)))
+    return PASSWORD_RESET_RESPONSE
+
+@app.post("/api/auth/password-reset/complete")
+def complete_password_reset(body:PasswordResetCompleteIn,response:Response):
+    if len(ACCOUNT_TOKEN_PEPPER)<32:
+        raise HTTPException(status_code=503,detail="Password recovery is not configured.")
+    from .account_tokens import consume_account_token
+    with db() as con:
+        user_id=consume_account_token(con,body.token,"password_reset",ACCOUNT_TOKEN_PEPPER)
+        if not user_id:
+            raise HTTPException(status_code=400,detail="The password-reset link is invalid or expired.")
+        row=con.execute("SELECT id,disabled FROM users WHERE id=?",(user_id,)).fetchone()
+        if not row or row["disabled"]:
+            raise HTTPException(status_code=400,detail="The password-reset link is invalid or expired.")
+        con.execute("UPDATE users SET password_hash=? WHERE id=?",(password_hash(body.password),user_id))
+        con.execute("DELETE FROM sessions WHERE user_id=?",(user_id,))
+        con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE user_id=? AND consumed_at IS NULL AND invalidated_at IS NULL",(iso_now(),user_id))
+    response.delete_cookie(SESSION_COOKIE,path="/",secure=COOKIE_SECURE,httponly=True,samesite="strict")
+    return {"password_reset":True,"sessions_revoked":True}
 
 @app.post("/api/auth/logout")
 def logout(request:Request,response:Response):
