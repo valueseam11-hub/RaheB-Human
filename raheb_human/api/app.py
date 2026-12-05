@@ -180,8 +180,12 @@ def startup():init_db()
 
 @app.get("/api/health")
 def health():
+        backend/postgres-persistence-and-workflow-v0.1
+    with db() as con: con.execute("SELECT 1")
+
     with db() as con:
         con.execute("SELECT 1")
+        main
     return {"status":"ok","service":"raheb-human-api","version":"0.2.0","mode":"configured-reference" if PRODUCTION_CONFIGURED else "development-reference","database_backend":"postgresql" if DATABASE_URL else "sqlite","external_actions_enabled":False}
 @app.get("/api/public-config")
 def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an AI representative, not the human owner.","legal":legal_status(),"account_creation_enabled":False,"personal_data_upload_enabled":False,"external_actions_enabled":False}
@@ -209,20 +213,35 @@ def logout(request:Request,response:Response):
 def me(user=Depends(session_user)):return {"user":user,"authenticated":True}
 
 @app.post("/api/demo/session")
-def create_demo_session(response:Response):
-    """Create an isolated short-lived workspace populated only with server fixtures."""
-    uid="demo-"+str(uuid4())
-    email=uid+"@demo.rahebhuman.invalid"
-    token=secrets.token_urlsafe(48)
-    expires=utcnow()+timedelta(hours=2)
+def create_demo_session(request:Request,response:Response):
+    """Create or resume an isolated short-lived workspace populated only with server fixtures."""
+    existing_token=request.cookies.get(SESSION_COOKIE)
     with db() as con:
+        # Expired synthetic sessions are cleaned up; cascading deletes remove their demo records.
+        expired=con.execute("SELECT id FROM users WHERE id LIKE 'demo-%' AND id IN (SELECT user_id FROM sessions WHERE expires_at<=?)",
+                            (iso_now(),)).fetchall()
+        for row in expired:
+            con.execute("DELETE FROM users WHERE id=?",(row["id"],))
+        if existing_token:
+            existing=con.execute("SELECT u.id,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0",
+                                 (digest(existing_token),)).fetchone()
+            if existing and existing["id"].startswith("demo-") and datetime.fromisoformat(existing["expires_at"])>utcnow():
+                remaining=max(1,int((datetime.fromisoformat(existing["expires_at"])-utcnow()).total_seconds()))
+                response.set_cookie(SESSION_COOKIE,existing_token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
+                                    max_age=remaining,path="/")
+                return {"authenticated":True,"mode":"synthetic_demo","expires_at":existing["expires_at"],
+                        "resumed":True,"notice":"Resumed your temporary synthetic-only workspace. Do not enter personal, employer or client information."}
+        uid="demo-"+str(uuid4())
+        email=uid+"@demo.rahebhuman.invalid"
+        token=secrets.token_urlsafe(48)
+        expires=utcnow()+timedelta(hours=2)
         con.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)",
                     (uid,email,password_hash(secrets.token_urlsafe(32)),iso_now()))
         con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
                     (session_token_digest(token),uid,expires.isoformat(),iso_now()))
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
                         max_age=7200,path="/")
-    return {"authenticated":True,"mode":"synthetic_demo","expires_at":expires.isoformat(),
+    return {"authenticated":True,"mode":"synthetic_demo","expires_at":expires.isoformat(),"resumed":False,
             "notice":"Temporary synthetic-only workspace. Do not enter personal, employer or client information."}
 
 @app.delete("/api/demo/session")
