@@ -102,3 +102,12 @@ Initial public language priorities: English, Arabic, French, Japanese, Portugues
 10. Monitoring, backup restoration, incident response and independent security review.
 
 Public marketing content must not imply that gated registration, personal-data uploads, live AI actions, accredited certification or production controls are already available.
+
+
+## Detailed course and assessment blueprint
+
+The six-course pathway is specified in [PROFESSIONAL_ACADEMY_CURRICULUM_V0.1.md](PROFESSIONAL_ACADEMY_CURRICULUM_V0.1.md), including learning outcomes, practical assessment methods, evidence requirements, credential integrity, appeals, continuing professional development and employer boundaries. It is a design specification; course enrolment, graded assessments and credential issuance are not yet live.
+
+## Website language coverage
+
+The public website navigation and the new About, member-value, course, credential and partner content have translation entries for English, Arabic, French, Japanese, Portuguese and Spanish. This is an initial reviewed-content baseline, not a claim that every page, future course, support interaction, legal document or employer workflow has been fully localized. Translation quality and assessment equivalence require continuing human review. Additional languages can be added using the same locale/version discipline.
