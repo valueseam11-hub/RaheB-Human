@@ -6,6 +6,7 @@ on:
     paths:
       - "raheb_human/api/**"
       - "tests/test_postgres_persistence.py"
+      - "migrations/**"
       - "requirements.txt"
       - ".github/workflows/postgres-integration-ci.yml"
   push:
