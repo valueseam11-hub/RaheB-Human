@@ -6,6 +6,8 @@ from raheb_human.api import app as api
 
 class WebApplicationTests(unittest.TestCase):
     def setUp(self):
+        self.original_database_url=api.DATABASE_URL
+        api.DATABASE_URL=None
         self.temp=tempfile.TemporaryDirectory()
         api.DB_PATH=Path(self.temp.name)/"test.sqlite3"
         api.AGREEMENT_PATH=Path(self.temp.name)/"missing-agreement.md"
@@ -16,6 +18,7 @@ class WebApplicationTests(unittest.TestCase):
     def tearDown(self):
         self.client.close()
         self.temp.cleanup()
+        api.DATABASE_URL=self.original_database_url
 
     def demo_session(self):
         response=self.client.post("/api/demo/session",json={})
