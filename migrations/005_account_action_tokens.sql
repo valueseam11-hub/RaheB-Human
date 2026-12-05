@@ -16,6 +16,3 @@ CREATE INDEX IF NOT EXISTS idx_account_action_tokens_user_purpose
 CREATE INDEX IF NOT EXISTS idx_account_action_tokens_expiry
     ON account_action_tokens(expires_at);
 
--- Redemption happens before a user session exists. The restricted runtime role
--- may operate on this table only through the digest-bound token service.
-GRANT SELECT, INSERT, UPDATE, DELETE ON account_action_tokens TO raheb_runtime;
