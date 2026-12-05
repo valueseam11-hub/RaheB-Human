@@ -14,6 +14,7 @@ from pydantic import BaseModel,Field
 APP_ROOT=Path(__file__).resolve().parents[2]
 WEB_ROOT=APP_ROOT/"web"
 DB_PATH=Path(os.environ.get("RAHEB_DB_PATH",APP_ROOT/"var"/"raheb-dev.sqlite3"))
+DATABASE_URL=os.environ.get("DATABASE_URL","").strip() or None
 SESSION_COOKIE="raheb_session"
 SESSION_TTL=timedelta(hours=12)
 COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
@@ -44,8 +45,40 @@ async def security_headers_and_origin_guard(request:Request,call_next):
     response.headers["Permissions-Policy"]="camera=(), microphone=(), geolocation=()"
     return response
 
+class PostgresCompatConnection:
+    """Translate the application's SQLite-style placeholders for psycopg."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    @staticmethod
+    def _sql(statement: str) -> str:
+        statement = statement.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        return statement.replace("?", "%s")
+
+    def execute(self, statement: str, parameters=()):
+        return self.connection.execute(self._sql(statement), parameters)
+
+    def executescript(self, script: str):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+
+
 @contextmanager
 def db():
+    if DATABASE_URL:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise RuntimeError("DATABASE_URL is configured but psycopg is not installed.") from exc
+        dsn = DATABASE_URL
+        if dsn.startswith("postgres://"):
+            dsn = "postgresql://" + dsn[len("postgres://"):]
+        with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10) as raw:
+            yield PostgresCompatConnection(raw)
+        return
+
     DB_PATH.parent.mkdir(parents=True,exist_ok=True)
     con=sqlite3.connect(DB_PATH,timeout=10,isolation_level="DEFERRED");con.row_factory=sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON");con.execute("PRAGMA journal_mode=WAL")
@@ -142,7 +175,7 @@ class ReviewIn(BaseModel):
 def startup():init_db()
 
 @app.get("/api/health")
-def health():return {"status":"ok","service":"raheb-human-api","version":"0.1.0","mode":"development-reference" if not PRODUCTION_CONFIGURED else "configured-reference","external_actions_enabled":False}
+def health():\n    with db() as con: con.execute("SELECT 1")\n    return {"status":"ok","service":"raheb-human-api","version":"0.2.0","mode":"configured-reference" if PRODUCTION_CONFIGURED else "development-reference","database_backend":"postgresql" if DATABASE_URL else "sqlite","external_actions_enabled":False}
 @app.get("/api/public-config")
 def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an AI representative, not the human owner.","legal":legal_status(),"account_creation_enabled":False,"personal_data_upload_enabled":False,"external_actions_enabled":False}
 @app.get("/api/legal-status")
