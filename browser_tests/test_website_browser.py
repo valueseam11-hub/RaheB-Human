@@ -138,6 +138,26 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertIn("AI literacy for your profession", self.page.locator("#academy").inner_text())
         self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
 
+    def test_about_courses_credentials_and_partner_content(self):
+        response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        self.assertEqual(response.status, 200)
+        expected_sections = ["about", "why-raheb", "academy", "courses", "partners"]
+        for section_id in expected_sections:
+            self.assertTrue(self.page.locator(f"#{section_id}").count(), f"Missing section #{section_id}")
+        self.assertIn("We help people bring their professional experience into the AI era", self.page.locator("#about").inner_text())
+        self.assertIn("Carry your capability with you", self.page.locator("#why-raheb").inner_text())
+        self.assertIn("AI Foundations for Everyone", self.page.locator("#courses").inner_text())
+        self.assertIn("Human-in-the-Loop Oversight", self.page.locator("#courses").inner_text())
+        self.assertIn("proposed RaheB Human credential", self.page.locator("#courses").inner_text())
+        self.assertIn("not claiming external accreditation", self.page.locator("#courses").inner_text())
+        self.assertIn("Universities and training providers", self.page.locator("#partners").inner_text())
+        self.assertIn("We do not promise that AI will never change a job", self.page.locator("#partners").inner_text())
+        missing = self.page.locator("a[href^='#']").evaluate_all(
+            "(links) => links.map(a => a.getAttribute('href')).filter(h => h.length > 1 && !document.getElementById(h.slice(1)))"
+        )
+        self.assertEqual(missing, [], f"Broken in-page navigation targets: {missing}")
+        self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
+
     def test_workplace_photography_loads(self):
         self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
         photos = self.page.locator("img[src^='https://images.unsplash.com']")
