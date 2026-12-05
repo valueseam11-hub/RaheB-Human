@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
-import hmac
+import logging
 import os
 import secrets
 import time
@@ -19,8 +18,9 @@ from datetime import timedelta
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import app as api
-from .account_tokens import account_token_digest
 
+
+logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 8
 LEASE = timedelta(minutes=2)
@@ -91,7 +91,7 @@ def _finish_failure(item, error: Exception):
     next_at = (now + timedelta(seconds=delay)).isoformat()
     safe_error = type(error).__name__[:80]
     with api.db() as con:
-        con.execute(
+        result = con.execute(
             """UPDATE account_email_outbox
                SET attempts=?,available_at=?,failed_at=?,last_error=?,
                    locked_until=NULL,lock_token=NULL,
@@ -101,7 +101,7 @@ def _finish_failure(item, error: Exception):
             (attempts, next_at, now.isoformat() if terminal else None, safe_error,
              terminal, terminal, item["id"], item["lock_token"]),
         )
-        if terminal and item["purpose"] == "password_reset":
+        if result.rowcount == 1 and terminal and item["purpose"] == "password_reset":
             # The worker still has the token only in memory; caller supplies digest
             # below through the item to avoid persisting bearer material.
             digest = item.get("token_digest")
@@ -120,8 +120,10 @@ def process_one() -> bool:
         raw_token = decrypt_payload(item["id"], item["encrypted_payload"])
         api._send_password_reset_email(item["recipient"], raw_token)
         _finish_success(item)
+        logger.info("account_mail_outbox_delivered id=%s purpose=%s", item["id"], item["purpose"])
     except Exception as exc:
         _finish_failure(item, exc)
+        logger.warning("account_mail_outbox_attempt_failed id=%s purpose=%s error_type=%s", item["id"], item["purpose"], type(exc).__name__)
     return True
 
 

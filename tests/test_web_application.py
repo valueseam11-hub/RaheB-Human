@@ -245,5 +245,45 @@ class WebApplicationTests(unittest.TestCase):
         self.assertTrue(ended.json()["ended"])
         self.assertEqual(self.client.get("/api/representatives").status_code,401)
 
+    def test_mail_worker_lease_prevents_parallel_claim_and_recovers_expired_lease(self):
+        from raheb_human.api import mail_worker
+        with api.db() as con:
+            con.execute("INSERT INTO account_email_outbox(id,recipient,encrypted_payload,token_digest,purpose,created_at,available_at) VALUES(?,?,?,?,?,?,?)",('lease-test','test@example.test','ciphertext','digest','password_reset',api.iso_now(),api.iso_now()))
+        first=mail_worker.claim_one()
+        self.assertIsNotNone(first)
+        self.assertIsNone(mail_worker.claim_one())
+        with api.db() as con:
+            con.execute("UPDATE account_email_outbox SET locked_until=? WHERE id=?",((api.utcnow()-api.SESSION_TTL).isoformat(),'lease-test'))
+        recovered=mail_worker.claim_one()
+        self.assertIsNotNone(recovered)
+        self.assertNotEqual(first['lock_token'],recovered['lock_token'])
+
+    def test_mail_worker_retries_and_invalidates_token_after_terminal_failure(self):
+        from raheb_human.api import mail_worker
+        from raheb_human.api.account_tokens import create_account_token
+        api.ACCOUNT_TOKEN_PEPPER='test-account-token-pepper-0123456789'
+        raw,digest,expires=create_account_token('password_reset',api.ACCOUNT_TOKEN_PEPPER)
+        user_id=self._create_password_reset_user()
+        with api.db() as con:
+            con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",(digest,user_id,'password_reset',expires.isoformat(),api.iso_now()))
+            con.execute("INSERT INTO account_email_outbox(id,recipient,encrypted_payload,token_digest,purpose,created_at,available_at) VALUES(?,?,?,?,?,?,?)",('retry-test','test@example.test','!invalid-ciphertext',digest,'password_reset',api.iso_now(),api.iso_now()))
+        self.assertTrue(mail_worker.process_one())
+        with api.db() as con:
+            row=con.execute("SELECT attempts,failed_at,last_error FROM account_email_outbox WHERE id='retry-test'").fetchone()
+        self.assertEqual(row['attempts'],1)
+        self.assertIsNone(row['failed_at'])
+        self.assertEqual(row['last_error'],'ValueError')
+        with api.db() as con:
+            con.execute("UPDATE account_email_outbox SET attempts=7,available_at=?,locked_until=NULL,lock_token=NULL WHERE id='retry-test'",(api.iso_now(),))
+        self.assertTrue(mail_worker.process_one())
+        with api.db() as con:
+            row=con.execute("SELECT attempts,failed_at,recipient,encrypted_payload FROM account_email_outbox WHERE id='retry-test'").fetchone()
+            token=con.execute("SELECT invalidated_at FROM account_action_tokens WHERE token_digest=?",(digest,)).fetchone()
+        self.assertEqual(row['attempts'],8)
+        self.assertIsNotNone(row['failed_at'])
+        self.assertEqual(row['recipient'],'')
+        self.assertEqual(row['encrypted_payload'],'')
+        self.assertIsNotNone(token['invalidated_at'])
+
 if __name__=="__main__":
     unittest.main()
