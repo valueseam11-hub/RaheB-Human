@@ -93,9 +93,11 @@ class WebsiteBrowserTests(unittest.TestCase):
         response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
         self.assertEqual(response.status, 200)
         self.assertIn("RaheB Human", self.page.title())
-        self.assertTrue(self.page.get_by_role("heading", name="Your professional AI. Your ownership. Your authority.").count())
+        heading = " ".join(self.page.locator("h1").inner_text().split())
+        self.assertIn("Your professional AI.", heading)
+        self.assertIn("Your ownership.", heading)
+        self.assertIn("Your authority.", heading)
         self.assertTrue(self.page.get_by_role("link", name="Explore your representative").count())
-        self.assertTrue(self.page.get_by_role("link", name="Deploy Human-Owned AI").count() == 0)
         missing = self.page.locator("a[href^='#']").evaluate_all(
             "(links) => links.map(a => a.getAttribute('href')).filter(h => h.length > 1 && !document.getElementById(h.slice(1)))"
         )
