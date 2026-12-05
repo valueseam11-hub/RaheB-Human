@@ -162,6 +162,7 @@ class WebApplicationTests(unittest.TestCase):
         old_raw,old_digest,old_expiry=create_account_token('password_reset',api.ACCOUNT_TOKEN_PEPPER)
         with api.db() as con:
             con.execute('INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)',(old_digest,user_id,'password_reset',old_expiry.isoformat(),api.iso_now()))
+            con.execute("INSERT INTO account_email_outbox(id,recipient,encrypted_payload,token_digest,purpose,created_at,available_at) VALUES(?,?,?,?,?,?,?)",('old-mail','reset@example.test','old-ciphertext',old_digest,'password_reset',api.iso_now(),api.iso_now()))
         with patch.dict('os.environ',{'RAHEB_MAIL_ENCRYPTION_KEY':base64.urlsafe_b64encode(b'Z'*32).decode('ascii'),'RAHEB_SMTP_HOST':'smtp.example.test','RAHEB_SMTP_USERNAME':'test','RAHEB_SMTP_PASSWORD':'test-only','RAHEB_EMAIL_FROM':'no-reply@example.test','RAHEB_PASSWORD_RESET_URL':'https://example.test/reset'}):
             response=self.client.post('/api/auth/password-reset/request',json={'email':'reset@example.test'})
         self.assertEqual(response.status_code,202)
