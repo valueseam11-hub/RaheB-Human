@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .app import APP_ROOT, db, iso_now
+from .app import APP_ROOT, DATABASE_URL, db, iso_now
 
 MIGRATIONS_DIR = APP_ROOT / "migrations"
 
