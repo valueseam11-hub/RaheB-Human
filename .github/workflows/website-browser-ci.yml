@@ -6,7 +6,7 @@ on:
     paths:
       - "web/**"
       - "raheb_human/api/**"
-      - "tests/test_website_browser.py"
+      - "browser_tests/**"
       - "requirements.txt"
       - ".github/workflows/website-browser-ci.yml"
   push:
@@ -41,4 +41,4 @@ jobs:
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
       - name: Run real-browser website and safe-preview tests
-        run: python -m unittest discover -s tests -p 'test_website_browser.py' -v
+        run: python -m unittest discover -s browser_tests -p 'test_website_browser.py' -v
