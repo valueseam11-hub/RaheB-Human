@@ -175,7 +175,10 @@ class ReviewIn(BaseModel):
 def startup():init_db()
 
 @app.get("/api/health")
-def health():\n    with db() as con: con.execute("SELECT 1")\n    return {"status":"ok","service":"raheb-human-api","version":"0.2.0","mode":"configured-reference" if PRODUCTION_CONFIGURED else "development-reference","database_backend":"postgresql" if DATABASE_URL else "sqlite","external_actions_enabled":False}
+def health():
+    with db() as con:
+        con.execute("SELECT 1")
+    return {"status":"ok","service":"raheb-human-api","version":"0.2.0","mode":"configured-reference" if PRODUCTION_CONFIGURED else "development-reference","database_backend":"postgresql" if DATABASE_URL else "sqlite","external_actions_enabled":False}
 @app.get("/api/public-config")
 def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an AI representative, not the human owner.","legal":legal_status(),"account_creation_enabled":False,"personal_data_upload_enabled":False,"external_actions_enabled":False}
 @app.get("/api/legal-status")
