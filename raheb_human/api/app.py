@@ -1,13 +1,14 @@
 """RaheB Human web/API application. Development reference; not production-hardened."""
 from __future__ import annotations
-import hashlib,hmac,ipaddress,json,os,secrets,sqlite3,ssl,smtplib
+import base64,hashlib,hmac,ipaddress,json,os,secrets,sqlite3,ssl,smtplib
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from email.message import EmailMessage
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
-from fastapi import BackgroundTasks,Depends,FastAPI,HTTPException,Request,Response
+from fastapi import Depends,FastAPI,HTTPException,Request,Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel,Field
@@ -354,44 +355,50 @@ def _send_password_reset_email(recipient: str, raw_token: str) -> None:
         smtp.login(username,password)
         smtp.send_message(message)
 
-def _deliver_password_reset_email(recipient: str, raw_token: str) -> None:
-    """Send after the generic HTTP response; invalidate the token on any delivery failure."""
-    from .account_tokens import account_token_digest
+def _mail_encryption_key() -> bytes:
+    encoded=os.environ.get('RAHEB_MAIL_ENCRYPTION_KEY','')
     try:
-        _send_password_reset_email(recipient,raw_token)
-    except Exception:
-        with db() as con:
-            con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE token_digest=? AND consumed_at IS NULL",
-                        (iso_now(),account_token_digest(raw_token,"password_reset",ACCOUNT_TOKEN_PEPPER)))
+        key=base64.urlsafe_b64decode(encoded.encode('ascii'))
+    except Exception as exc:
+        raise RuntimeError('Mail encryption key must be URL-safe base64 for 32 random bytes.') from exc
+    if len(key)!=32:
+        raise RuntimeError('Mail encryption key must decode to exactly 32 bytes.')
+    return key
 
-@app.post("/api/auth/password-reset/request",status_code=202)
-def request_password_reset(body:PasswordResetRequestIn,request:Request,background_tasks:BackgroundTasks):
+def _queue_password_reset_email(con,recipient: str,raw_token: str,token_digest: str) -> None:
+    from uuid import uuid4
+    outbox_id=str(uuid4())
+    nonce=secrets.token_bytes(12)
+    encrypted=AESGCM(_mail_encryption_key()).encrypt(nonce,raw_token.encode('utf-8'),outbox_id.encode('utf-8'))
+    payload=base64.urlsafe_b64encode(nonce+encrypted).decode('ascii')
+    now=iso_now()
+    con.execute('INSERT INTO account_email_outbox(id,recipient,encrypted_payload,token_digest,purpose,created_at,available_at) VALUES(?,?,?,?,?,?,?)',
+                (outbox_id,recipient,payload,token_digest,'password_reset',now,now))
+
+@app.post('/api/auth/password-reset/request',status_code=202)
+def request_password_reset(body:PasswordResetRequestIn,request:Request):
     email=body.email.strip().lower()
-    buckets=_auth_bucket_keys("password-reset:"+email,request)
-    raw_token=None
-    recipient=None
-    blocked=False
+    buckets=_auth_bucket_keys('password-reset:'+email,request)
+    try:
+        _mail_encryption_key()
+        mail_encryption_ready=True
+    except Exception:
+        mail_encryption_ready=False
     with db() as con:
         blocked=_reserve_auth_attempts(con,buckets)
         if not blocked:
-            row=con.execute("SELECT id,email FROM users WHERE email=? AND disabled=0 AND id NOT LIKE ?",(email,"demo-%")).fetchone()
-            configured=len(ACCOUNT_TOKEN_PEPPER)>=32 and all(os.environ.get(k) for k in (
-                "RAHEB_SMTP_HOST","RAHEB_SMTP_USERNAME","RAHEB_SMTP_PASSWORD","RAHEB_EMAIL_FROM","RAHEB_PASSWORD_RESET_URL"
-            ))
+            row=con.execute('SELECT id,email FROM users WHERE email=? AND disabled=0 AND id NOT LIKE ?', (email,'demo-%')).fetchone()
+            configured=len(ACCOUNT_TOKEN_PEPPER)>=32 and mail_encryption_ready and all(os.environ.get(k) for k in ('RAHEB_SMTP_HOST','RAHEB_SMTP_USERNAME','RAHEB_SMTP_PASSWORD','RAHEB_EMAIL_FROM','RAHEB_PASSWORD_RESET_URL'))
             if row and configured:
                 from .account_tokens import create_account_token
-                raw_token,token_digest,expires=create_account_token("password_reset",ACCOUNT_TOKEN_PEPPER)
-                recipient=row["email"]
+                raw_token,token_digest,expires=create_account_token('password_reset',ACCOUNT_TOKEN_PEPPER)
                 now=iso_now()
-                con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE user_id=? AND purpose=? AND consumed_at IS NULL AND invalidated_at IS NULL",(now,row["id"],"password_reset"))
-                con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",(token_digest,row["id"],"password_reset",expires.isoformat(),now))
-        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",((utcnow()-timedelta(days=1)).isoformat(),))
-    if raw_token and recipient:
-        # SMTP latency and provider failures must not create a simple account-
-        # enumeration timing oracle. Delivery occurs after the same response.
-        background_tasks.add_task(_deliver_password_reset_email,recipient,raw_token)
+                con.execute('UPDATE account_action_tokens SET invalidated_at=? WHERE user_id=? AND purpose=? AND consumed_at IS NULL AND invalidated_at IS NULL',(now,row['id'],'password_reset'))
+                con.execute("UPDATE account_email_outbox SET failed_at=?,recipient='',encrypted_payload='',locked_until=NULL,lock_token=NULL,last_error='superseded' WHERE token_digest IN (SELECT token_digest FROM account_action_tokens WHERE user_id=? AND purpose='password_reset' AND invalidated_at=?) AND sent_at IS NULL AND failed_at IS NULL",(now,row['id'],now))
+                con.execute('INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)',(token_digest,row['id'],'password_reset',expires.isoformat(),now))
+                _queue_password_reset_email(con,row['email'],raw_token,token_digest)
+        con.execute('DELETE FROM auth_rate_limits WHERE window_started_at<?',((utcnow()-timedelta(days=1)).isoformat(),))
     return PASSWORD_RESET_RESPONSE
-
 @app.post("/api/auth/password-reset/complete")
 def complete_password_reset(body:PasswordResetCompleteIn,response:Response):
     if len(ACCOUNT_TOKEN_PEPPER)<32:

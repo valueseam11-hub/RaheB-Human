@@ -26,7 +26,7 @@ def apply_migrations() -> int:
     if not DATABASE_URL:
         # Skip only PostgreSQL-only RLS migrations. Portable migrations added
         # later (for example account tokens) still run in SQLite tests.
-        files = [path for path in files if int(path.name.split("_", 1)[0]) not in {3, 4, 6}]
+        files = [path for path in files if int(path.name.split("_", 1)[0]) not in {3, 4, 6, 8}]
     applied_count = 0
     with db(migration=True) as con:
         con.execute(
@@ -71,7 +71,7 @@ def apply_migrations() -> int:
 def assert_schema_current() -> None:
     files = _migration_files()
     if not DATABASE_URL:
-        files = [path for path in files if int(path.name.split("_", 1)[0]) not in {3, 4, 6}]
+        files = [path for path in files if int(path.name.split("_", 1)[0]) not in {3, 4, 6, 8}]
     with db() as con:
         try:
             rows = con.execute(
