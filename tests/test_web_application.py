@@ -25,6 +25,17 @@ class WebApplicationTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         return response.json()
 
+    def test_demo_session_resume_uses_the_keyed_session_digest(self):
+        first=self.client.post("/api/demo/session",json={})
+        self.assertEqual(first.status_code,200,first.text)
+        first_user=self.client.get("/api/auth/me")
+        self.assertEqual(first_user.status_code,200,first_user.text)
+        resumed=self.client.post("/api/demo/session",json={})
+        self.assertEqual(resumed.status_code,200,resumed.text)
+        self.assertTrue(resumed.json()["resumed"])
+        second_user=self.client.get("/api/auth/me")
+        self.assertEqual(second_user.status_code,200,second_user.text)
+        self.assertEqual(second_user.json()["user"]["id"],first_user.json()["user"]["id"])
     def test_health_and_security_headers(self):
         response=self.client.get("/api/health")
         self.assertEqual(response.status_code,200)
