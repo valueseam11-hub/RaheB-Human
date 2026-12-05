@@ -80,7 +80,7 @@ class WebApplicationTests(unittest.TestCase):
             versions=[row["version"] for row in con.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()]
-        self.assertEqual(versions,[1,2,5])
+        self.assertEqual(versions,[1,2,5,7])
         with api.db() as con:
             columns={row['name'] for row in con.execute('PRAGMA table_info(account_action_tokens)').fetchall()}
         self.assertTrue({'token_digest','user_id','purpose','expires_at','consumed_at','invalidated_at'}.issubset(columns))
@@ -155,31 +155,25 @@ class WebApplicationTests(unittest.TestCase):
         self.assertEqual(replay.status_code,400)
 
     def test_password_reset_request_invalidates_previous_unconsumed_token(self):
+        import base64
         from raheb_human.api.account_tokens import create_account_token
-        api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
+        api.ACCOUNT_TOKEN_PEPPER='test-account-token-pepper-0123456789'
         user_id=self._create_password_reset_user()
-        old_raw,old_digest,old_expiry=create_account_token("password_reset",api.ACCOUNT_TOKEN_PEPPER)
+        old_raw,old_digest,old_expiry=create_account_token('password_reset',api.ACCOUNT_TOKEN_PEPPER)
         with api.db() as con:
-            con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",
-                        (old_digest,user_id,"password_reset",old_expiry.isoformat(),api.iso_now()))
-        with patch.dict("os.environ",{
-            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
-            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
-            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
-        }):
-            sent=[]
-            with patch.object(api,"_send_password_reset_email",side_effect=lambda email,token:sent.append(token)):
-                response=self.client.post("/api/auth/password-reset/request",json={"email":"reset@example.test"})
+            con.execute('INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)',(old_digest,user_id,'password_reset',old_expiry.isoformat(),api.iso_now()))
+        with patch.dict('os.environ',{'RAHEB_MAIL_ENCRYPTION_KEY':base64.urlsafe_b64encode(b'Z'*32).decode('ascii'),'RAHEB_SMTP_HOST':'smtp.example.test','RAHEB_SMTP_USERNAME':'test','RAHEB_SMTP_PASSWORD':'test-only','RAHEB_EMAIL_FROM':'no-reply@example.test','RAHEB_PASSWORD_RESET_URL':'https://example.test/reset'}):
+            response=self.client.post('/api/auth/password-reset/request',json={'email':'reset@example.test'})
         self.assertEqual(response.status_code,202)
-        self.assertEqual(len(sent),1)
         with api.db() as con:
-            old=con.execute("SELECT invalidated_at FROM account_action_tokens WHERE token_digest=?",(old_digest,)).fetchone()
-        self.assertIsNotNone(old["invalidated_at"])
-        replay=self.client.post("/api/auth/password-reset/complete",json={
-            "token":old_raw,"password":"another-password-long-enough"
-        })
+            old=con.execute('SELECT invalidated_at FROM account_action_tokens WHERE token_digest=?',(old_digest,)).fetchone()
+            queued=con.execute('SELECT failed_at,last_error,encrypted_payload FROM account_email_outbox WHERE token_digest=?',(old_digest,)).fetchone()
+        self.assertIsNotNone(old['invalidated_at'])
+        self.assertIsNotNone(queued['failed_at'])
+        self.assertEqual(queued['last_error'],'superseded')
+        self.assertEqual(queued['encrypted_payload'],'')
+        replay=self.client.post('/api/auth/password-reset/complete',json={'token':old_raw,'password':'another-password-long-enough'})
         self.assertEqual(replay.status_code,400)
-
     def test_login_rate_limit_persists_failed_attempts(self):
         for attempt in range(api.AUTH_MAX_ATTEMPTS):
             response=self.client.post("/api/auth/login",json={
