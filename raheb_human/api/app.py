@@ -334,7 +334,7 @@ def create_demo_session(request:Request,response:Response):
             con.execute("DELETE FROM users WHERE id=?",(row["id"],))
         if existing_token:
             existing=con.execute("SELECT u.id,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0",
-                                 (digest(existing_token),)).fetchone()
+                                 (session_token_digest(existing_token),)).fetchone()
             if existing and existing["id"].startswith("demo-") and datetime.fromisoformat(existing["expires_at"])>utcnow():
                 remaining=max(1,int((datetime.fromisoformat(existing["expires_at"])-utcnow()).total_seconds()))
                 response.set_cookie(SESSION_COOKIE,existing_token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
