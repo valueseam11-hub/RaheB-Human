@@ -138,6 +138,66 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertIn("AI literacy for your profession", self.page.locator("#academy").inner_text())
         self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
 
+    def test_full_site_localization_for_about_courses_and_partners(self):
+        response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        self.assertEqual(response.status, 200)
+        picker = self.page.locator("#site-language")
+        expected = {
+            "en": {
+                "about": "Make professional AI ownership practical.",
+                "courses": "AI Foundations for Everyone",
+                "partners": "Employers and industry",
+                "nav": "About us",
+                "direction": "ltr",
+            },
+            "fr": {
+                "about": "Rendre concrète la propriété de son IA professionnelle.",
+                "courses": "Les fondamentaux de l’IA pour tous",
+                "partners": "Employeurs et entreprises",
+                "nav": "À propos",
+                "direction": "ltr",
+            },
+            "es": {
+                "about": "Hacer realidad la propiedad de la IA profesional.",
+                "courses": "Fundamentos de IA para todos",
+                "partners": "Empleadores e industria",
+                "nav": "Quiénes somos",
+                "direction": "ltr",
+            },
+            "pt": {
+                "about": "Tornar prática a propriedade da IA profissional.",
+                "courses": "Fundamentos de IA para todos",
+                "partners": "Empregadores e indústria",
+                "nav": "Sobre nós",
+                "direction": "ltr",
+            },
+            "ja": {
+                "about": "専門職AIの所有を現実的なものにする。",
+                "courses": "すべての人のためのAI基礎",
+                "partners": "雇用主・産業界",
+                "nav": "RaheB Humanについて",
+                "direction": "ltr",
+            },
+            "ar": {
+                "about": "جعل امتلاك ممثل ذكاء اصطناعي مهني أمراً عملياً.",
+                "courses": "أساسيات الذكاء الاصطناعي للجميع",
+                "partners": "أصحاب العمل والقطاع الصناعي",
+                "nav": "من نحن",
+                "direction": "rtl",
+            },
+        }
+        for language, phrases in expected.items():
+            picker.select_option(language)
+            self.assertEqual(self.page.locator("html").get_attribute("lang"), language)
+            self.assertEqual(self.page.locator("html").get_attribute("dir"), phrases["direction"])
+            self.assertIn(phrases["about"], self.page.locator("#about").inner_text())
+            self.assertIn(phrases["courses"], self.page.locator("#courses").inner_text())
+            self.assertIn(phrases["partners"], self.page.locator("#partners").inner_text())
+            self.assertIn(phrases["nav"], self.page.locator("nav[aria-label='Main navigation']").inner_text())
+            self.assertFalse(self.page_errors, f"Browser JavaScript errors in {language}: {self.page_errors}")
+        picker.select_option("en")
+        self.assertIn("Our commitment to workers", self.page.locator("#partners").inner_text())
+
     def test_about_courses_credentials_and_partner_content(self):
         response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
         self.assertEqual(response.status, 200)
@@ -148,10 +208,15 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertIn("Carry your capability with you", self.page.locator("#why-raheb").inner_text())
         self.assertIn("AI Foundations for Everyone", self.page.locator("#courses").inner_text())
         self.assertIn("Human-in-the-Loop Oversight", self.page.locator("#courses").inner_text())
-        self.assertIn("proposed RaheB Human credential", self.page.locator("#courses").inner_text())
-        self.assertIn("not claiming external accreditation", self.page.locator("#courses").inner_text())
+        self.assertIn("not currently externally accredited", self.page.locator("#courses").inner_text())
         self.assertIn("Universities and training providers", self.page.locator("#partners").inner_text())
         self.assertIn("We do not promise that AI will never change a job", self.page.locator("#partners").inner_text())
+        course_cards = self.page.locator("#courses .course-grid article")
+        self.assertEqual(course_cards.count(), 6)
+        for code in ["RH-101", "RH-201", "RH-301", "RH-401", "RH-501", "RH-601"]:
+            self.assertIn(code, self.page.locator("#courses").inner_text())
+        self.assertIn("Course status:", self.page.locator("#courses").inner_text())
+        self.assertIn("not yet open", self.page.locator("#courses").inner_text())
         missing = self.page.locator("a[href^='#']").evaluate_all(
             "(links) => links.map(a => a.getAttribute('href')).filter(h => h.length > 1 && !document.getElementById(h.slice(1)))"
         )

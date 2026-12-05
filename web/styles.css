@@ -199,3 +199,9 @@ html[dir="rtl"] .about-principle,html[dir="rtl"] .credential-panel ul{direction:
 html[dir="rtl"] .workforce-note{border-left:0;border-right:3px solid var(--gold)}
 @media(max-width:900px){.about-intro{grid-template-columns:1fr;gap:15px}.about-grid{grid-template-columns:1fr 1fr}.course-grid,.partner-grid{grid-template-columns:1fr 1fr}.nav{gap:12px}}
 @media(max-width:600px){.about-grid,.why-grid,.course-grid,.partner-grid{grid-template-columns:1fr}.about-principle{grid-template-columns:1fr;gap:10px;padding:23px}.credential-panel{grid-template-columns:1fr;padding:24px}.credential-panel .credential-caveat{grid-column:auto}.partner-cta{align-items:flex-start;flex-direction:column}.partner-cta .btn{width:100%}}
+
+/* Course status: transparent distinction between curriculum design and live enrolment. */
+.academy-status{max-width:1180px;margin:0 auto 24px;padding:16px 20px;border:1px solid #e5d8b5;border-left:4px solid var(--gold);border-radius:7px;background:#fcfaf4;color:#59677a;font-size:13px;line-height:1.7}
+.academy-status b{color:var(--navy)}
+html[dir="rtl"] .academy-status{border-left:1px solid #e5d8b5;border-right:4px solid var(--gold)}
+.course-grid article small+small{padding-top:7px}
