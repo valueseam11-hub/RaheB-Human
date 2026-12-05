@@ -1,0 +1,161 @@
+"""Real-browser smoke tests for the RaheB Human public website and safe preview.
+
+These tests exercise the existing FastAPI application with an isolated temporary
+SQLite database. They do not use production credentials or external AI actions.
+"""
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class WebsiteBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix="raheb-web-test-")
+        cls.port_socket = socket.socket()
+        cls.port_socket.bind(("127.0.0.1", 0))
+        cls.port = cls.port_socket.getsockname()[1]
+        cls.port_socket.close()
+        env = os.environ.copy()
+        env["RAHEB_DB_PATH"] = str(Path(cls.temp_dir.name) / "browser-tests.sqlite3")
+        env["RAHEB_SESSION_PEPPER"] = "isolated-browser-test-pepper-not-production"
+        env["RAHEB_COOKIE_SECURE"] = "0"
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        cls.server = subprocess.Popen(
+            [
+                sys.executable, "-m", "uvicorn", "raheb_human.api.app:app",
+                "--host", "127.0.0.1", "--port", str(cls.port), "--log-level", "warning",
+            ],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if cls.server.poll() is not None:
+                output = cls.server.stdout.read() if cls.server.stdout else ""
+                raise RuntimeError(f"Test server exited before startup:\n{output}")
+            try:
+                with urllib.request.urlopen(cls.base_url + "/api/health", timeout=2) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.25)
+        else:
+            cls.server.terminate()
+            raise RuntimeError("Test server did not become healthy within 30 seconds")
+
+        cls.playwright = sync_playwright().start()
+        cls.browser = cls.playwright.chromium.launch()
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "browser"):
+            cls.browser.close()
+        if hasattr(cls, "playwright"):
+            cls.playwright.stop()
+        if hasattr(cls, "server") and cls.server.poll() is None:
+            cls.server.terminate()
+            try:
+                cls.server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                cls.server.kill()
+        if hasattr(cls, "temp_dir"):
+            cls.temp_dir.cleanup()
+
+    def setUp(self):
+        self.context = self.browser.new_context(viewport={"width": 1440, "height": 1000})
+        self.page = self.context.new_page()
+        self.page_errors = []
+        self.page.on("pageerror", lambda error: self.page_errors.append(str(error)))
+
+    def tearDown(self):
+        self.context.close()
+
+    def test_homepage_content_navigation_and_local_targets(self):
+        response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        self.assertEqual(response.status, 200)
+        self.assertIn("RaheB Human", self.page.title())
+        self.assertTrue(self.page.get_by_role("heading", name="Your professional AI. Your ownership. Your authority.").count())
+        self.assertTrue(self.page.get_by_role("link", name="Explore your representative").count())
+        self.assertTrue(self.page.get_by_role("link", name="Deploy Human-Owned AI").count() == 0)
+        missing = self.page.locator("a[href^='#']").evaluate_all(
+            "(links) => links.map(a => a.getAttribute('href')).filter(h => h.length > 1 && !document.getElementById(h.slice(1)))"
+        )
+        self.assertEqual(missing, [], f"Broken in-page navigation targets: {missing}")
+        image_data = self.page.locator("img").evaluate_all(
+            "(images) => images.map(img => ({src: img.currentSrc || img.src, alt: img.alt, complete: img.complete, width: img.naturalWidth}))"
+        )
+        self.assertTrue(image_data, "Homepage should include its brand and workplace imagery")
+        self.assertTrue(all(item["alt"].strip() for item in image_data), f"Images missing alt text: {image_data}")
+        self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
+
+    def test_workplace_photography_loads(self):
+        self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        photos = self.page.locator("img[src^='https://images.unsplash.com']")
+        self.assertGreaterEqual(photos.count(), 3, "Expected the three workplace photographs")
+        failures = []
+        for index in range(photos.count()):
+            photo = photos.nth(index)
+            photo.scroll_into_view_if_needed()
+            try:
+                self.page.wait_for_function(
+                    "(img) => img.complete",
+                    arg=photo.element_handle(),
+                    timeout=20000,
+                )
+            except Exception as error:
+                failures.append(f"{photo.get_attribute('src')}: {error}")
+                continue
+            dimensions = photo.evaluate("(img) => ({width: img.naturalWidth, height: img.naturalHeight})")
+            if dimensions["width"] < 1 or dimensions["height"] < 1:
+                failures.append(f"{photo.get_attribute('src')}: loaded with dimensions {dimensions}")
+        self.assertEqual(failures, [], "One or more workplace photos failed to load")
+
+    def test_mobile_navigation_opens_and_closes(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        menu = self.page.get_by_role("button", name="Open navigation")
+        self.assertTrue(menu.is_visible())
+        self.assertEqual(menu.get_attribute("aria-expanded"), "false")
+        menu.click()
+        self.assertEqual(menu.get_attribute("aria-expanded"), "true")
+        self.assertTrue(self.page.get_by_role("navigation", name="Main navigation").is_visible())
+        self.page.get_by_role("navigation", name="Main navigation").get_by_role("link", name="How it works").click()
+        self.assertEqual(menu.get_attribute("aria-expanded"), "false")
+
+    def test_workspace_route_and_public_safety_gates(self):
+        config_response = self.page.request.get(self.base_url + "/api/public-config")
+        self.assertEqual(config_response.status, 200)
+        config = config_response.json()
+        self.assertFalse(config["account_creation_enabled"])
+        self.assertFalse(config["personal_data_upload_enabled"])
+        self.assertFalse(config["external_actions_enabled"])
+
+        response = self.page.goto(self.base_url + "/app", wait_until="domcontentloaded")
+        self.assertEqual(response.status, 200)
+        self.assertTrue(self.page.get_by_role("heading", name="Meet your representative.").count())
+        self.assertTrue(self.page.get_by_text("SAFE PREVIEW MODE").count())
+        self.assertTrue(self.page.locator("#visual-attestation").count())
+        self.assertFalse(self.page_errors, f"Workspace JavaScript errors: {self.page_errors}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
