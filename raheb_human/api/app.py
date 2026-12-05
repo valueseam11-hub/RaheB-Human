@@ -65,7 +65,10 @@ class PostgresCompatConnection:
         return self.connection.execute(self._sql(statement), parameters)
 
     def executescript(self, script: str):
-        for statement in script.split(";"):
+        # Migration scripts contain full-line SQL comments; remove them before
+        # splitting the deliberately simple, semicolon-terminated statements.
+        clean="\\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
+        for statement in clean.split(";"):
             if statement.strip():
                 self.execute(statement)
 
@@ -277,7 +280,7 @@ def login(body:LoginIn,request:Request,response:Response):
                 con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
                 authenticated_user={"id":row["id"],"email":row["email"]}
         # Bound storage growth from abandoned login attempts.
-        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",(utcnow()-timedelta(days=1)).isoformat())
+        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",((utcnow()-timedelta(days=1)).isoformat(),))
     # These responses occur after transaction commit so abuse counters persist.
     if blocked:
         raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
