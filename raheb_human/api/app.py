@@ -203,43 +203,58 @@ def register(_:RegisterIn):raise HTTPException(status_code=403,detail="Account c
 AUTH_WINDOW=timedelta(minutes=15)
 AUTH_MAX_ATTEMPTS=8
 
-def _auth_bucket_key(email:str,request:Request)->str:
+def _auth_bucket_keys(email:str,request:Request)->list[str]:
     forwarded=request.headers.get("x-forwarded-for","").split(",",1)[0].strip()
     client_ip=request.client.host if request.client else "unknown"
     ip=forwarded if forwarded and os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1" else client_ip
-    raw=f"{email.strip().lower()}|{ip}"
-    return hmac.new(SESSION_PEPPER.encode(),raw.encode(),hashlib.sha256).hexdigest()
+    # Separate account+IP and IP-only buckets resist both targeted guessing and
+    # high-volume attacks against many accounts from one network address.
+    values=[f"account|{email.strip().lower()}|{ip}",f"network|{ip}"]
+    return [hmac.new(SESSION_PEPPER.encode(),v.encode(),hashlib.sha256).hexdigest() for v in values]
 
-def _check_auth_rate_limit(con,bucket_key:str)->None:
+def _check_auth_rate_limit(con,bucket_keys:list[str])->None:
     now=utcnow()
-    row=con.execute("SELECT window_started_at,attempts FROM auth_rate_limits WHERE bucket_key=?",(bucket_key,)).fetchone()
-    if row and datetime.fromisoformat(row["window_started_at"])+AUTH_WINDOW>now and int(row["attempts"])>=AUTH_MAX_ATTEMPTS:
-        raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
+    for bucket_key in bucket_keys:
+        row=con.execute("SELECT window_started_at,attempts FROM auth_rate_limits WHERE bucket_key=?",(bucket_key,)).fetchone()
+        if row and datetime.fromisoformat(row["window_started_at"])+AUTH_WINDOW>now and int(row["attempts"])>=AUTH_MAX_ATTEMPTS:
+            raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
 
-def _record_auth_failure(con,bucket_key:str)->None:
+def _record_auth_failure(con,bucket_keys:list[str])->None:
     now=iso_now()
-    con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
-                   ON CONFLICT(bucket_key) DO UPDATE SET
-                   window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
-                   attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END""",
-                (bucket_key,now, (utcnow()-AUTH_WINDOW).isoformat(),(utcnow()-AUTH_WINDOW).isoformat()))
+    cutoff=(utcnow()-AUTH_WINDOW).isoformat()
+    for bucket_key in bucket_keys:
+        con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
+                       ON CONFLICT(bucket_key) DO UPDATE SET
+                       window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
+                       attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END""",
+                    (bucket_key,now,cutoff,cutoff))
 
 @app.post("/api/auth/login")
 def login(body:LoginIn,request:Request,response:Response):
     email=body.email.strip().lower()
-    bucket=_auth_bucket_key(email,request)
+    buckets=_auth_bucket_keys(email,request)
+    failure=False
+    authenticated_user=None
+    expires=None
+    token=None
     with db() as con:
-        _check_auth_rate_limit(con,bucket)
+        _check_auth_rate_limit(con,buckets)
         row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
         if not row or not password_matches(body.password,row["password_hash"]):
-            _record_auth_failure(con,bucket)
-            raise HTTPException(status_code=401,detail="Email or password is incorrect")
-        con.execute("DELETE FROM auth_rate_limits WHERE bucket_key=?",(bucket,))
-        token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
-        con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
-        con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
+            _record_auth_failure(con,buckets)
+            failure=True
+        else:
+            con.execute("DELETE FROM auth_rate_limits WHERE bucket_key IN (?,?)",tuple(buckets))
+            token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
+            con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
+            con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
+            authenticated_user={"id":row["id"],"email":row["email"]}
+    # Raise only after leaving the transaction: failed-attempt counters must commit.
+    if failure:
+        raise HTTPException(status_code=401,detail="Email or password is incorrect")
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
-    return {"authenticated":True,"user":{"id":row["id"],"email":row["email"]},"expires_at":expires.isoformat()}
+    return {"authenticated":True,"user":authenticated_user,"expires_at":expires.isoformat()}
+
 @app.post("/api/auth/logout")
 def logout(request:Request,response:Response):
     token=request.cookies.get(SESSION_COOKIE)
