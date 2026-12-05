@@ -61,6 +61,33 @@ class WebApplicationTests(unittest.TestCase):
         finally:
             api.SESSION_PEPPER=original
 
+    def test_versioned_migrations_are_applied_and_current(self):
+        from raheb_human.api.migrations import assert_schema_current
+        assert_schema_current()
+        with api.db() as con:
+            versions=[row["version"] for row in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()]
+        self.assertEqual(versions,[1,2])
+
+    def test_login_rate_limit_persists_failed_attempts(self):
+        for attempt in range(api.AUTH_MAX_ATTEMPTS):
+            response=self.client.post("/api/auth/login",json={
+                "email":"unknown@example.test","password":"not-the-password"
+            })
+            self.assertEqual(response.status_code,401,response.text)
+        blocked=self.client.post("/api/auth/login",json={
+            "email":"unknown@example.test","password":"not-the-password"
+        })
+        self.assertEqual(blocked.status_code,429,blocked.text)
+
+    def test_password_verifier_accepts_legacy_pbkdf2_hash(self):
+        salt=b"0123456789abcdef"
+        derived=__import__("hashlib").pbkdf2_hmac("sha256",b"legacy-password",salt,310000)
+        stored="pbkdf2_sha256$310000$"+salt.hex()+"$"+derived.hex()
+        self.assertTrue(api.password_matches("legacy-password",stored))
+        self.assertFalse(api.password_matches("incorrect",stored))
+
     def test_password_hash_is_salted_and_verified(self):
         first=api.password_hash("a-strong-password")
         second=api.password_hash("a-strong-password")

@@ -1,6 +1,6 @@
 """RaheB Human web/API application. Development reference; not production-hardened."""
 from __future__ import annotations
-import hashlib,hmac,json,os,secrets,sqlite3
+import hashlib,hmac,ipaddress,json,os,secrets,sqlite3
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
@@ -15,13 +15,21 @@ APP_ROOT=Path(__file__).resolve().parents[2]
 WEB_ROOT=APP_ROOT/"web"
 DB_PATH=Path(os.environ.get("RAHEB_DB_PATH",APP_ROOT/"var"/"raheb-dev.sqlite3"))
 DATABASE_URL=os.environ.get("DATABASE_URL","").strip() or None
+RUNTIME_DATABASE_URL=os.environ.get("RAHEB_RUNTIME_DATABASE_URL","").strip() or None
 SESSION_COOKIE="raheb_session"
 SESSION_TTL=timedelta(hours=12)
 COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
 AGREEMENT_PATH=Path(os.environ.get("RAHEB_AGREEMENT_PATH",APP_ROOT/"legal"/"service-agreement.md"))
 PRIVACY_PATH=Path(os.environ.get("RAHEB_PRIVACY_PATH",APP_ROOT/"legal"/"privacy-notice.md"))
 SESSION_PEPPER=os.environ.get("RAHEB_SESSION_PEPPER","development-only-change-before-deployment")
-PRODUCTION_CONFIGURED=SESSION_PEPPER!="development-only-change-before-deployment"
+RAHEB_ENV=os.environ.get("RAHEB_ENV",os.environ.get("RAILWAY_ENVIRONMENT_NAME","development")).strip().lower()
+PRODUCTION_CONFIGURED=(
+    SESSION_PEPPER!="development-only-change-before-deployment"
+    and len(SESSION_PEPPER)>=32
+    and bool(DATABASE_URL)
+    and bool(RUNTIME_DATABASE_URL)
+    and COOKIE_SECURE
+)
 app=FastAPI(title="RaheB Human API",version="0.1.0",description="Human-owned professional representative application API. No external agent actions are enabled.",docs_url="/api/docs",redoc_url=None)
 
 @app.middleware("http")
@@ -59,23 +67,45 @@ class PostgresCompatConnection:
         return self.connection.execute(self._sql(statement), parameters)
 
     def executescript(self, script: str):
-        for statement in script.split(";"):
+        # PostgreSQL migrations may contain procedural blocks (DO $ ... $)
+        # with internal semicolons. Send the entire migration as one simple-query
+        # batch; never split SQL text on semicolons.
+        if self.connection.__class__.__module__.startswith("psycopg"):
+            # Keep the baseline schema portable while translating SQLite's
+            # AUTOINCREMENT primary key to PostgreSQL's native identity sequence.
+            postgres_script=script.replace(
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "BIGSERIAL PRIMARY KEY",
+            )
+            self.connection.execute(postgres_script, prepare=False)
+            return
+        # SQLite migration files use one semicolon-terminated statement per line.
+        clean="\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
+        for statement in clean.split(";"):
             if statement.strip():
                 self.execute(statement)
 
 
 @contextmanager
-def db():
-    if DATABASE_URL:
+def db(owner_id: str | None = None, *, migration: bool = False):
+    # All application traffic uses the restricted runtime identity. Only the
+    # explicit migration entry point may use DATABASE_URL (schema owner).
+    dsn_value=DATABASE_URL if migration else (RUNTIME_DATABASE_URL or DATABASE_URL)
+    if not migration and RAHEB_ENV=="production" and not RUNTIME_DATABASE_URL:
+        raise RuntimeError("Production requires RAHEB_RUNTIME_DATABASE_URL for all application database access.")
+    if dsn_value:
         try:
             import psycopg
             from psycopg.rows import dict_row
         except ImportError as exc:
             raise RuntimeError("DATABASE_URL is configured but psycopg is not installed.") from exc
-        dsn = DATABASE_URL
+        dsn = dsn_value
         if dsn.startswith("postgres://"):
             dsn = "postgresql://" + dsn[len("postgres://"):]
         with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10) as raw:
+            if owner_id is not None:
+                # Transaction-local context cannot leak through pooled/reused connections.
+                raw.execute("SELECT set_config('raheb.owner_id', %s, true)", (owner_id,))
             yield PostgresCompatConnection(raw)
         return
 
@@ -99,20 +129,10 @@ def session_token_digest(token: str) -> str:
     return hmac.new(SESSION_PEPPER.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 def init_db():
-    with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,created_at TEXT NOT NULL,disabled INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires_at TEXT NOT NULL,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS consent(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,purpose TEXT NOT NULL,granted INTEGER NOT NULL,document_version TEXT NOT NULL,document_hash TEXT NOT NULL,recorded_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS representatives(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,label TEXT NOT NULL,profession TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,ai_disclosure TEXT NOT NULL,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS knowledge(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,representative_id TEXT NOT NULL REFERENCES representatives(id) ON DELETE CASCADE,title TEXT NOT NULL,source_type TEXT NOT NULL,source_origin TEXT NOT NULL,content TEXT NOT NULL,content_digest TEXT NOT NULL,data_scope TEXT NOT NULL,version INTEGER NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,reviewed_at TEXT);
-        CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,representative_id TEXT NOT NULL REFERENCES representatives(id) ON DELETE CASCADE,task_type TEXT NOT NULL,request_text TEXT NOT NULL,draft_json TEXT NOT NULL,source_ids_json TEXT NOT NULL,state TEXT NOT NULL,created_at TEXT NOT NULL,reviewed_at TEXT,review_note TEXT);
-        CREATE TABLE IF NOT EXISTS evidence(seq INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,event_type TEXT NOT NULL,subject_id TEXT NOT NULL,payload_json TEXT NOT NULL,occurred_at TEXT NOT NULL,previous_digest TEXT NOT NULL,record_digest TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-        CREATE INDEX IF NOT EXISTS idx_knowledge_owner_state ON knowledge(owner_id,state);
-        CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id,created_at);
-        CREATE INDEX IF NOT EXISTS idx_evidence_owner_seq ON evidence(owner_id,seq);
-        """)
+    """Explicit schema migration entry point; never called automatically in production."""
+    from .migrations import apply_migrations
+    return apply_migrations()
+
 
 def audit(con,owner_id,event,subject,payload):
     row=con.execute("SELECT record_digest FROM evidence WHERE owner_id=? ORDER BY seq DESC LIMIT 1",(owner_id,)).fetchone()
@@ -132,16 +152,32 @@ def verify_evidence(con,owner_id):
     return True
 
 def password_hash(password,salt=None):
-    salt=salt or secrets.token_bytes(16);derived=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,310000)
-    return "pbkdf2_sha256$310000$" + salt.hex() + "$" + derived.hex()
+    """Use Argon2id when installed; retain PBKDF2 verification for legacy hashes."""
+    salt=salt or secrets.token_bytes(16)
+    try:
+        from argon2 import PasswordHasher
+        from argon2.low_level import Type
+        hasher=PasswordHasher(time_cost=3,memory_cost=65536,parallelism=2,hash_len=32,salt_len=16)
+        return hasher.hash(password)
+    except ImportError:
+        derived=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,600000)
+        return "pbkdf2_sha256$600000$" + salt.hex() + "$" + derived.hex()
 
 def password_matches(password,stored):
     try:
+        if stored.startswith("$argon2"):
+            from argon2 import PasswordHasher
+            from argon2.exceptions import VerifyMismatchError, VerificationError
+            try:
+                PasswordHasher().verify(stored,password)
+                return True
+            except (VerifyMismatchError,VerificationError):
+                return False
         algorithm,rounds,salt_hex,expected=stored.split("$")
-        if algorithm!="pbkdf2_sha256" or int(rounds)!=310000:return False
+        if algorithm!="pbkdf2_sha256" or int(rounds) not in {310000,600000}:return False
         actual=hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt_hex),int(rounds)).hex()
         return hmac.compare_digest(actual,expected)
-    except (ValueError,TypeError):return False
+    except (ValueError,TypeError,ImportError):return False
 
 def legal_status():
     agreement=AGREEMENT_PATH.is_file();privacy=PRIVACY_PATH.is_file()
@@ -176,7 +212,23 @@ class ReviewIn(BaseModel):
     note:str=Field(default="",max_length=1000)
 
 @app.on_event("startup")
-def startup():init_db()
+def startup():
+    if RAHEB_ENV=="production":
+        if not DATABASE_URL:
+            raise RuntimeError("Production requires DATABASE_URL for migration/readiness; SQLite is not accepted.")
+        if not RUNTIME_DATABASE_URL:
+            raise RuntimeError("Production requires RAHEB_RUNTIME_DATABASE_URL for restricted tenant access.")
+        if not COOKIE_SECURE:
+            raise RuntimeError("Production requires RAHEB_COOKIE_SECURE=1 behind HTTPS.")
+        if SESSION_PEPPER=="development-only-change-before-deployment" or len(SESSION_PEPPER)<32:
+            raise RuntimeError("Production requires a high-entropy RAHEB_SESSION_PEPPER of at least 32 characters.")
+        if os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1" and not os.environ.get("RAHEB_TRUSTED_PROXY_CIDRS"):
+            raise RuntimeError("Proxy headers cannot be trusted without an explicit trusted-proxy allowlist.")
+    if DATABASE_URL:
+        from .migrations import assert_schema_current
+        assert_schema_current()
+    else:
+        init_db()
 
 @app.get("/api/health")
 def health():
@@ -193,15 +245,77 @@ def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an 
 def get_legal_status():return legal_status()
 @app.post("/api/auth/register",status_code=403)
 def register(_:RegisterIn):raise HTTPException(status_code=403,detail="Account creation is disabled until the approved service agreement and privacy notice are published and reviewed.")
+AUTH_WINDOW=timedelta(minutes=15)
+AUTH_MAX_ATTEMPTS=8
+
+def _auth_bucket_keys(email:str,request:Request)->list[str]:
+    client_ip=request.client.host if request.client else "unknown"
+    # Forwarded addresses are trusted only when the immediate peer is in the
+    # operator-supplied proxy allowlist. Never trust arbitrary X-Forwarded-For.
+    forwarded=request.headers.get("x-forwarded-for","").split(",",1)[0].strip()
+    trusted=False
+    if forwarded and os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1":
+        try:
+            peer=ipaddress.ip_address(client_ip)
+            networks=[ipaddress.ip_network(v.strip(),strict=False) for v in os.environ.get("RAHEB_TRUSTED_PROXY_CIDRS","").split(",") if v.strip()]
+            trusted=any(peer in network for network in networks)
+            if trusted:
+                client_ip=str(ipaddress.ip_address(forwarded))
+        except ValueError:
+            trusted=False
+    values=[f"account|{email.strip().lower()}|{client_ip}",f"network|{client_ip}"]
+    return [hmac.new(SESSION_PEPPER.encode(),v.encode(),hashlib.sha256).hexdigest() for v in values]
+
+def _reserve_auth_attempts(con,bucket_keys:list[str])->bool:
+    """Atomically reserve an attempt in each bucket; return whether any is over limit."""
+    now=iso_now()
+    cutoff=(utcnow()-AUTH_WINDOW).isoformat()
+    blocked=False
+    for bucket_key in bucket_keys:
+        row=con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
+                           ON CONFLICT(bucket_key) DO UPDATE SET
+                           window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
+                           attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END
+                           RETURNING attempts""",
+                        (bucket_key,now,cutoff,cutoff)).fetchone()
+        if int(row["attempts"])>AUTH_MAX_ATTEMPTS:
+            blocked=True
+    return blocked
+
 @app.post("/api/auth/login")
-def login(body:LoginIn,response:Response):
+def login(body:LoginIn,request:Request,response:Response):
+    email=body.email.strip().lower()
+    buckets=_auth_bucket_keys(email,request)
+    failure=False
+    blocked=False
+    authenticated_user=None
+    expires=None
+    token=None
     with db() as con:
-        row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(body.email.strip().lower(),)).fetchone()
-        if not row or not password_matches(body.password,row["password_hash"]):raise HTTPException(status_code=401,detail="Email or password is incorrect")
-        token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
-        con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
+        blocked=_reserve_auth_attempts(con,buckets)
+        if not blocked:
+            row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
+            if not row or not password_matches(body.password,row["password_hash"]):
+                failure=True
+            else:
+                # Upgrade legacy PBKDF2 hashes to Argon2id after successful authentication.
+                if not row["password_hash"].startswith("$argon2"):
+                    con.execute("UPDATE users SET password_hash=? WHERE id=?",(password_hash(body.password),row["id"]))
+                con.execute("DELETE FROM auth_rate_limits WHERE bucket_key IN (?,?)",tuple(buckets))
+                token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
+                con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
+                con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
+                authenticated_user={"id":row["id"],"email":row["email"]}
+        # Bound storage growth from abandoned login attempts.
+        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",((utcnow()-timedelta(days=1)).isoformat(),))
+    # These responses occur after transaction commit so abuse counters persist.
+    if blocked:
+        raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
+    if failure:
+        raise HTTPException(status_code=401,detail="Email or password is incorrect")
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
-    return {"authenticated":True,"user":{"id":row["id"],"email":row["email"]},"expires_at":expires.isoformat()}
+    return {"authenticated":True,"user":authenticated_user,"expires_at":expires.isoformat()}
+
 @app.post("/api/auth/logout")
 def logout(request:Request,response:Response):
     token=request.cookies.get(SESSION_COOKIE)
@@ -260,13 +374,13 @@ def end_demo_session(request:Request,response:Response):
 @app.post("/api/representatives",status_code=201)
 def create_representative(body:RepresentativeIn,user=Depends(session_user)):
     rid=str(uuid4())
-    with db() as con:
+    with db(user["id"]) as con:
         con.execute("INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",(rid,user["id"],body.label,body.profession,1,"DRAFT","This is an AI representative, not the human owner.",iso_now()))
         audit(con,user["id"],"REPRESENTATIVE_CREATED",rid,{"profession":body.profession,"state":"DRAFT"})
     return {"id":rid,"label":body.label,"profession":body.profession,"version":1,"state":"DRAFT","ai_disclosure":"This is an AI representative, not the human owner.","note":"Draft only. No authority, model access or external actions are enabled."}
 @app.get("/api/representatives")
 def list_representatives(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,label,profession,version,state,ai_disclosure,created_at FROM representatives WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,label,profession,version,state,ai_disclosure,created_at FROM representatives WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 def owned_rep(con,owner_id,rep_id):
     row=con.execute("SELECT * FROM representatives WHERE id=? AND owner_id=?",(rep_id,owner_id)).fetchone()
@@ -282,7 +396,7 @@ DEMO_FIXTURES={
 def submit_knowledge(body:KnowledgeIn,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Personal knowledge ingestion remains disabled until approved legal documents and persistent-memory consent controls are published.")
-    with db() as con:
+    with db(user["id"]) as con:
         owned_rep(con,user["id"],body.representative_id)
         title,content=DEMO_FIXTURES[body.fixture_id]
         kid=str(uuid4());content_digest=digest(content)
@@ -298,7 +412,7 @@ def submit_knowledge(body:KnowledgeIn,user=Depends(session_user)):
 def approve_knowledge(knowledge_id:str,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Persistent personal knowledge approval is not enabled.")
-    with db() as con:
+    with db(user["id"]) as con:
         row=con.execute("SELECT * FROM knowledge WHERE id=? AND owner_id=?",(knowledge_id,user["id"])).fetchone()
         if not row:raise HTTPException(status_code=404,detail="Knowledge record not found")
         if row["state"]!="PENDING_OWNER_REVIEW":raise HTTPException(status_code=409,detail="Knowledge record is not pending review")
@@ -308,13 +422,13 @@ def approve_knowledge(knowledge_id:str,user=Depends(session_user)):
     return {"id":knowledge_id,"state":"APPROVED"}
 @app.get("/api/knowledge")
 def list_knowledge(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,representative_id,title,source_type,source_origin,content_digest,data_scope,version,state,created_at,reviewed_at FROM knowledge WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,representative_id,title,source_type,source_origin,content_digest,data_scope,version,state,created_at,reviewed_at FROM knowledge WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 @app.post("/api/tasks",status_code=201)
 def create_task(body:TaskIn,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Real task processing is not enabled. No model or external action will be invoked.")
-    with db() as con:
+    with db(user["id"]) as con:
         owned_rep(con,user["id"],body.representative_id)
         sources=con.execute("SELECT * FROM knowledge WHERE owner_id=? AND representative_id=? AND state='APPROVED' AND data_scope='demo:synthetic' ORDER BY created_at",(user["id"],body.representative_id)).fetchall()
         if not sources:raise HTTPException(status_code=409,detail="No owner-approved synthetic knowledge is available.")
@@ -333,11 +447,11 @@ def create_task(body:TaskIn,user=Depends(session_user)):
     return {"id":tid,**draft,"source_ids":source_ids,"state":"AWAITING_HUMAN_REVIEW"}
 @app.get("/api/tasks")
 def list_tasks(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 @app.post("/api/tasks/{task_id}/review")
 def review_task(task_id:str,body:ReviewIn,user=Depends(session_user)):
-    with db() as con:
+    with db(user["id"]) as con:
         row=con.execute("SELECT * FROM tasks WHERE id=? AND owner_id=?",(task_id,user["id"])).fetchone()
         if not row:raise HTTPException(status_code=404,detail="Task not found")
         if row["state"]!="AWAITING_HUMAN_REVIEW":raise HTTPException(status_code=409,detail="Task is not awaiting review")
@@ -347,7 +461,7 @@ def review_task(task_id:str,body:ReviewIn,user=Depends(session_user)):
     return {"id":task_id,"state":state,"external_action_performed":False}
 @app.get("/api/evidence")
 def evidence(user=Depends(session_user)):
-    with db() as con:
+    with db(user["id"]) as con:
         rows=con.execute("SELECT seq,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest FROM evidence WHERE owner_id=? ORDER BY seq",(user["id"],)).fetchall()
         valid=verify_evidence(con,user["id"])
     return {"integrity_valid":valid,"records":[{**dict(row),"payload":json.loads(row["payload_json"])} for row in rows],"integrity_note":"Hash linkage detects alteration relative to this database chain; it does not prove truth or independent attestation."}
