@@ -67,7 +67,7 @@ class PostgresCompatConnection:
     def executescript(self, script: str):
         # Migration scripts contain full-line SQL comments; remove them before
         # splitting the deliberately simple, semicolon-terminated statements.
-        clean="\\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
+        clean="\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
         for statement in clean.split(";"):
             if statement.strip():
                 self.execute(statement)
