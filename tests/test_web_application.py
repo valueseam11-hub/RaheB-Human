@@ -47,6 +47,20 @@ class WebApplicationTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/representatives").status_code,401)
         self.assertEqual(self.client.get("/api/evidence").status_code,401)
 
+    def test_session_token_digest_is_keyed_and_separate_from_plain_digest(self):
+        token="opaque-session-token-for-test"
+        original=api.SESSION_PEPPER
+        try:
+            api.SESSION_PEPPER="first-test-secret"
+            first=api.session_token_digest(token)
+            self.assertNotEqual(first,api.digest(token))
+            api.SESSION_PEPPER="second-test-secret"
+            second=api.session_token_digest(token)
+            self.assertNotEqual(first,second)
+            self.assertEqual(len(first),64)
+        finally:
+            api.SESSION_PEPPER=original
+
     def test_password_hash_is_salted_and_verified(self):
         first=api.password_hash("a-strong-password")
         second=api.password_hash("a-strong-password")
