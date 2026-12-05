@@ -74,7 +74,7 @@ class PostgresCompatConnection:
 
 
 @contextmanager
-def db():
+def db(owner_id: str | None = None):
     if DATABASE_URL:
         try:
             import psycopg
@@ -85,6 +85,9 @@ def db():
         if dsn.startswith("postgres://"):
             dsn = "postgresql://" + dsn[len("postgres://"):]
         with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10) as raw:
+            if owner_id is not None:
+                # Transaction-local context cannot leak through pooled/reused connections.
+                raw.execute("SELECT set_config('raheb.owner_id', %s, true)", (owner_id,))
             yield PostgresCompatConnection(raw)
         return
 
@@ -332,13 +335,13 @@ def end_demo_session(request:Request,response:Response):
 @app.post("/api/representatives",status_code=201)
 def create_representative(body:RepresentativeIn,user=Depends(session_user)):
     rid=str(uuid4())
-    with db() as con:
+    with db(user["id"]) as con:
         con.execute("INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",(rid,user["id"],body.label,body.profession,1,"DRAFT","This is an AI representative, not the human owner.",iso_now()))
         audit(con,user["id"],"REPRESENTATIVE_CREATED",rid,{"profession":body.profession,"state":"DRAFT"})
     return {"id":rid,"label":body.label,"profession":body.profession,"version":1,"state":"DRAFT","ai_disclosure":"This is an AI representative, not the human owner.","note":"Draft only. No authority, model access or external actions are enabled."}
 @app.get("/api/representatives")
 def list_representatives(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,label,profession,version,state,ai_disclosure,created_at FROM representatives WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,label,profession,version,state,ai_disclosure,created_at FROM representatives WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 def owned_rep(con,owner_id,rep_id):
     row=con.execute("SELECT * FROM representatives WHERE id=? AND owner_id=?",(rep_id,owner_id)).fetchone()
@@ -354,7 +357,7 @@ DEMO_FIXTURES={
 def submit_knowledge(body:KnowledgeIn,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Personal knowledge ingestion remains disabled until approved legal documents and persistent-memory consent controls are published.")
-    with db() as con:
+    with db(user["id"]) as con:
         owned_rep(con,user["id"],body.representative_id)
         title,content=DEMO_FIXTURES[body.fixture_id]
         kid=str(uuid4());content_digest=digest(content)
@@ -370,7 +373,7 @@ def submit_knowledge(body:KnowledgeIn,user=Depends(session_user)):
 def approve_knowledge(knowledge_id:str,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Persistent personal knowledge approval is not enabled.")
-    with db() as con:
+    with db(user["id"]) as con:
         row=con.execute("SELECT * FROM knowledge WHERE id=? AND owner_id=?",(knowledge_id,user["id"])).fetchone()
         if not row:raise HTTPException(status_code=404,detail="Knowledge record not found")
         if row["state"]!="PENDING_OWNER_REVIEW":raise HTTPException(status_code=409,detail="Knowledge record is not pending review")
@@ -380,13 +383,13 @@ def approve_knowledge(knowledge_id:str,user=Depends(session_user)):
     return {"id":knowledge_id,"state":"APPROVED"}
 @app.get("/api/knowledge")
 def list_knowledge(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,representative_id,title,source_type,source_origin,content_digest,data_scope,version,state,created_at,reviewed_at FROM knowledge WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,representative_id,title,source_type,source_origin,content_digest,data_scope,version,state,created_at,reviewed_at FROM knowledge WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 @app.post("/api/tasks",status_code=201)
 def create_task(body:TaskIn,user=Depends(session_user)):
     if not user["id"].startswith("demo-"):
         raise HTTPException(status_code=403,detail="Real task processing is not enabled. No model or external action will be invoked.")
-    with db() as con:
+    with db(user["id"]) as con:
         owned_rep(con,user["id"],body.representative_id)
         sources=con.execute("SELECT * FROM knowledge WHERE owner_id=? AND representative_id=? AND state='APPROVED' AND data_scope='demo:synthetic' ORDER BY created_at",(user["id"],body.representative_id)).fetchall()
         if not sources:raise HTTPException(status_code=409,detail="No owner-approved synthetic knowledge is available.")
@@ -405,11 +408,11 @@ def create_task(body:TaskIn,user=Depends(session_user)):
     return {"id":tid,**draft,"source_ids":source_ids,"state":"AWAITING_HUMAN_REVIEW"}
 @app.get("/api/tasks")
 def list_tasks(user=Depends(session_user)):
-    with db() as con:rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    with db(user["id"]) as con:rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
     return [dict(row) for row in rows]
 @app.post("/api/tasks/{task_id}/review")
 def review_task(task_id:str,body:ReviewIn,user=Depends(session_user)):
-    with db() as con:
+    with db(user["id"]) as con:
         row=con.execute("SELECT * FROM tasks WHERE id=? AND owner_id=?",(task_id,user["id"])).fetchone()
         if not row:raise HTTPException(status_code=404,detail="Task not found")
         if row["state"]!="AWAITING_HUMAN_REVIEW":raise HTTPException(status_code=409,detail="Task is not awaiting review")
@@ -419,7 +422,7 @@ def review_task(task_id:str,body:ReviewIn,user=Depends(session_user)):
     return {"id":task_id,"state":state,"external_action_performed":False}
 @app.get("/api/evidence")
 def evidence(user=Depends(session_user)):
-    with db() as con:
+    with db(user["id"]) as con:
         rows=con.execute("SELECT seq,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest FROM evidence WHERE owner_id=? ORDER BY seq",(user["id"],)).fetchall()
         valid=verify_evidence(con,user["id"])
     return {"integrity_valid":valid,"records":[{**dict(row),"payload":json.loads(row["payload_json"])} for row in rows],"integrity_note":"Hash linkage detects alteration relative to this database chain; it does not prove truth or independent attestation."}
