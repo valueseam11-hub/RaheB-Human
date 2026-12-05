@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from raheb_human.api import app as api
 
 
+     backend/postgres-persistence-and-workflow-v0.1
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "PostgreSQL service is not configured for this test run")
 class PostgreSQLPersistenceTests(unittest.TestCase):
     @classmethod
@@ -20,6 +21,14 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
         if not dsn:
             raise RuntimeError("TEST_DATABASE_URL is required for PostgreSQL integration tests")
         cls.original_database_url = api.DATABASE_URL
+
+@unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Requires the dedicated PostgreSQL CI service")
+class PostgreSQLPersistenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.original_database_url = api.DATABASE_URL
+        dsn = os.environ["TEST_DATABASE_URL"]
+        main
         api.DATABASE_URL = dsn
         api.init_db()
 

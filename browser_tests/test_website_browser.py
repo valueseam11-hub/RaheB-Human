@@ -109,6 +109,35 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertTrue(all(item["alt"].strip() for item in image_data), f"Images missing alt text: {image_data}")
         self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
 
+    def test_professional_academy_and_language_switcher(self):
+        response = self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
+        self.assertEqual(response.status, 200)
+        self.assertTrue(self.page.locator("#academy").is_visible())
+        self.assertTrue(self.page.get_by_text("THE RAHEB HUMAN PROFESSIONAL ACADEMY").count())
+        picker = self.page.locator("#site-language")
+        self.assertTrue(picker.is_visible())
+
+        expected = {
+            "en": ("AI literacy for your profession", "ltr"),
+            "fr": ("Culture de l’IA dans votre métier", "ltr"),
+            "es": ("Alfabetización en IA para tu profesión", "ltr"),
+            "pt": ("Literacia em IA para a sua profissão", "ltr"),
+            "ja": ("職種に応じたAIリテラシー", "ltr"),
+            "ar": ("الثقافة الرقمية للذكاء الاصطناعي في مهنتك", "rtl"),
+        }
+        for language, (phrase, direction) in expected.items():
+            picker.select_option(language)
+            self.assertEqual(self.page.locator("html").get_attribute("lang"), language)
+            self.assertEqual(self.page.locator("html").get_attribute("dir"), direction)
+            self.assertIn(phrase, self.page.locator("#academy").inner_text())
+        picker.select_option("ar")
+        self.page.reload(wait_until="domcontentloaded")
+        self.assertEqual(self.page.locator("html").get_attribute("lang"), "ar")
+        self.assertEqual(self.page.locator("html").get_attribute("dir"), "rtl")
+        picker.select_option("en")
+        self.assertIn("AI literacy for your profession", self.page.locator("#academy").inner_text())
+        self.assertFalse(self.page_errors, f"Browser JavaScript errors: {self.page_errors}")
+
     def test_workplace_photography_loads(self):
         self.page.goto(self.base_url + "/", wait_until="domcontentloaded")
         photos = self.page.locator("img[src^='https://images.unsplash.com']")

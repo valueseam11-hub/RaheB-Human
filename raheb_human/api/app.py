@@ -94,6 +94,10 @@ def utcnow(): return datetime.now(timezone.utc)
 def iso_now(): return utcnow().isoformat()
 def digest(value:str)->str: return hashlib.sha256(value.encode()).hexdigest()
 
+def session_token_digest(token: str) -> str:
+    """Return a keyed digest so a database-only disclosure does not expose reusable session tokens."""
+    return hmac.new(SESSION_PEPPER.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+
 def init_db():
     with db() as con:
         con.executescript("""
@@ -147,7 +151,7 @@ def session_user(request:Request):
     token=request.cookies.get(SESSION_COOKIE)
     if not token:raise HTTPException(status_code=401,detail="Authentication required")
     with db() as con:
-        row=con.execute("SELECT u.id,u.email,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0",(digest(token),)).fetchone()
+        row=con.execute("SELECT u.id,u.email,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0",(session_token_digest(token),)).fetchone()
     if not row or datetime.fromisoformat(row["expires_at"])<=utcnow():raise HTTPException(status_code=401,detail="Session expired or invalid")
     return {"id":row["id"],"email":row["email"]}
 
@@ -176,7 +180,12 @@ def startup():init_db()
 
 @app.get("/api/health")
 def health():
+        backend/postgres-persistence-and-workflow-v0.1
     with db() as con: con.execute("SELECT 1")
+
+    with db() as con:
+        con.execute("SELECT 1")
+        main
     return {"status":"ok","service":"raheb-human-api","version":"0.2.0","mode":"configured-reference" if PRODUCTION_CONFIGURED else "development-reference","database_backend":"postgresql" if DATABASE_URL else "sqlite","external_actions_enabled":False}
 @app.get("/api/public-config")
 def public_config():return {"product":"RaheB Human","ai_disclosure":"This is an AI representative, not the human owner.","legal":legal_status(),"account_creation_enabled":False,"personal_data_upload_enabled":False,"external_actions_enabled":False}
@@ -190,14 +199,14 @@ def login(body:LoginIn,response:Response):
         row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(body.email.strip().lower(),)).fetchone()
         if not row or not password_matches(body.password,row["password_hash"]):raise HTTPException(status_code=401,detail="Email or password is incorrect")
         token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
-        con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(digest(token),row["id"],expires.isoformat(),iso_now()))
+        con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
     return {"authenticated":True,"user":{"id":row["id"],"email":row["email"]},"expires_at":expires.isoformat()}
 @app.post("/api/auth/logout")
 def logout(request:Request,response:Response):
     token=request.cookies.get(SESSION_COOKIE)
     if token:
-        with db() as con:con.execute("DELETE FROM sessions WHERE token_hash=?",(digest(token),))
+        with db() as con:con.execute("DELETE FROM sessions WHERE token_hash=?",(session_token_digest(token),))
     response.delete_cookie(SESSION_COOKIE,path="/",secure=COOKIE_SECURE,httponly=True,samesite="strict")
     return {"authenticated":False}
 @app.get("/api/auth/me")
@@ -229,7 +238,7 @@ def create_demo_session(request:Request,response:Response):
         con.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)",
                     (uid,email,password_hash(secrets.token_urlsafe(32)),iso_now()))
         con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
-                    (digest(token),uid,expires.isoformat(),iso_now()))
+                    (session_token_digest(token),uid,expires.isoformat(),iso_now()))
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
                         max_age=7200,path="/")
     return {"authenticated":True,"mode":"synthetic_demo","expires_at":expires.isoformat(),"resumed":False,
@@ -240,11 +249,11 @@ def end_demo_session(request:Request,response:Response):
     token=request.cookies.get(SESSION_COOKIE)
     if token:
         with db() as con:
-            row=con.execute("SELECT user_id FROM sessions WHERE token_hash=?",(digest(token),)).fetchone()
+            row=con.execute("SELECT user_id FROM sessions WHERE token_hash=?",(session_token_digest(token),)).fetchone()
             if row and row["user_id"].startswith("demo-"):
                 con.execute("DELETE FROM users WHERE id=?",(row["user_id"],))
             else:
-                con.execute("DELETE FROM sessions WHERE token_hash=?",(digest(token),))
+                con.execute("DELETE FROM sessions WHERE token_hash=?",(session_token_digest(token),))
     response.delete_cookie(SESSION_COOKIE,path="/",secure=COOKIE_SECURE,httponly=True,samesite="strict")
     return {"ended":True}
 
