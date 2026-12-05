@@ -118,6 +118,82 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             visible = runtime.execute("SELECT id FROM representatives").fetchall()
             self.assertEqual([row["id"] for row in visible], [rep_b])
 
+    def test_rls_isolates_all_owner_tables_for_reads_writes_updates_and_missing_context(self):
+        import uuid
+        import psycopg
+
+        owner_a, owner_b = str(uuid.uuid4()), str(uuid.uuid4())
+        rep_a, rep_b = str(uuid.uuid4()), str(uuid.uuid4())
+        knowledge_a, knowledge_b = str(uuid.uuid4()), str(uuid.uuid4())
+        task_a, task_b = str(uuid.uuid4()), str(uuid.uuid4())
+        now = api.iso_now()
+        with api.db(migration=True) as admin:
+            for owner_id, suffix, rep_id in ((owner_a, "a", rep_a), (owner_b, "b", rep_b)):
+                admin.execute(
+                    "INSERT INTO users(id,email,password_hash,created_at,disabled) VALUES(?,?,?,?,?)",
+                    (owner_id, f"rls-full-{suffix}-{owner_id}@example.test", "test-only", now, 0),
+                )
+                admin.execute(
+                    "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (rep_id, owner_id, f"RLS {suffix}", "Test", 1, "DRAFT", "AI representative", now),
+                )
+            for owner_id, rep_id, knowledge_id, task_id, suffix in (
+                (owner_a, rep_a, knowledge_a, task_a, "a"),
+                (owner_b, rep_b, knowledge_b, task_b, "b"),
+            ):
+                admin.execute(
+                    "INSERT INTO knowledge(id,owner_id,representative_id,title,source_type,source_origin,content,content_digest,data_scope,version,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (knowledge_id, owner_id, rep_id, f"Knowledge {suffix}", "SYNTHETIC", "test-fixture", "synthetic content", "digest", "professional", 1, "APPROVED", now),
+                )
+                admin.execute(
+                    "INSERT INTO tasks(id,owner_id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (task_id, owner_id, rep_id, "test_task", "synthetic request", "{}", "[]", "AWAITING_HUMAN_REVIEW", now),
+                )
+                admin.execute(
+                    "INSERT INTO evidence(owner_id,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest) VALUES(?,?,?,?,?,?,?)",
+                    (owner_id, "TEST", rep_id, "{}", now, "GENESIS", f"digest-{suffix}"),
+                )
+
+        # No owner context is a deny-by-default state: protected tables expose no rows.
+        with api.db() as unscoped:
+            for table in ("representatives", "knowledge", "tasks", "evidence"):
+                self.assertEqual(unscoped.execute(f"SELECT owner_id FROM {table}").fetchall(), [], table)
+
+        # Owner A sees only A's records, even when the query omits an owner filter.
+        with api.db(owner_a) as runtime:
+            for table, expected_id in (("representatives", rep_a), ("knowledge", knowledge_a), ("tasks", task_a)):
+                rows = runtime.execute(f"SELECT id FROM {table}").fetchall()
+                self.assertEqual([row["id"] for row in rows], [expected_id], table)
+            evidence = runtime.execute("SELECT owner_id FROM evidence").fetchall()
+            self.assertEqual([row["owner_id"] for row in evidence], [owner_a])
+            self.assertEqual(runtime.execute("UPDATE knowledge SET title='cross-tenant mutation' WHERE id=?", (knowledge_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("DELETE FROM tasks WHERE id=?", (task_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("DELETE FROM evidence WHERE owner_id=?", (owner_b,)).rowcount, 0)
+
+        # A forged owner_id cannot be used to create rows in any protected table.
+        insert_attempts = [
+            ("representatives", "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, "forged", "Test", 1, "DRAFT", "AI representative", now)),
+            ("knowledge", "INSERT INTO knowledge(id,owner_id,representative_id,title,source_type,source_origin,content,content_digest,data_scope,version,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, rep_b, "forged", "SYNTHETIC", "test", "x", "x", "professional", 1, "PENDING_OWNER_REVIEW", now)),
+            ("tasks", "INSERT INTO tasks(id,owner_id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, rep_b, "test", "x", "{}", "[]", "DRAFT", now)),
+            ("evidence", "INSERT INTO evidence(owner_id,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest) VALUES(?,?,?,?,?,?,?)", (owner_b, "FORGED", rep_b, "{}", now, "GENESIS", str(uuid.uuid4()))),
+        ]
+        for table, statement, parameters in insert_attempts:
+            with self.subTest(table=table), api.db(owner_a) as runtime:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    runtime.execute(statement, parameters)
+
+        # Missing context also rejects writes; it must never default to a tenant.
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            with api.db() as unscoped:
+                unscoped.execute(
+                    "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), owner_a, "unscoped", "Test", 1, "DRAFT", "AI representative", now),
+                )
+
+        with api.db(owner_b) as runtime:
+            visible = runtime.execute("SELECT id FROM representatives").fetchall()
+            self.assertEqual([row["id"] for row in visible], [rep_b])
+
     @classmethod
     def tearDownClass(cls):
         if getattr(api, "DATABASE_URL", None):
