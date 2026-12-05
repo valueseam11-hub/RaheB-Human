@@ -67,8 +67,13 @@ class PostgresCompatConnection:
         return self.connection.execute(self._sql(statement), parameters)
 
     def executescript(self, script: str):
-        # Migration scripts contain full-line SQL comments; remove them before
-        # splitting the deliberately simple, semicolon-terminated statements.
+        # PostgreSQL migrations may contain procedural blocks (DO $ ... $)
+        # with internal semicolons. Send the entire migration as one simple-query
+        # batch; never split SQL text on semicolons.
+        if self.connection.__class__.__module__.startswith("psycopg"):
+            self.connection.execute(script, prepare=False)
+            return
+        # SQLite migration files use one semicolon-terminated statement per line.
         clean="\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
         for statement in clean.split(";"):
             if statement.strip():
@@ -76,12 +81,12 @@ class PostgresCompatConnection:
 
 
 @contextmanager
-def db(owner_id: str | None = None):
-    # Schema migrations use DATABASE_URL (migration/admin identity). Authenticated
-    # tenant operations must use the separately provisioned least-privilege role.
-    dsn_value=RUNTIME_DATABASE_URL if owner_id is not None else DATABASE_URL
-    if owner_id is not None and RAHEB_ENV=="production" and not RUNTIME_DATABASE_URL:
-        raise RuntimeError("Production tenant operations require RAHEB_RUNTIME_DATABASE_URL.")
+def db(owner_id: str | None = None, *, migration: bool = False):
+    # All application traffic uses the restricted runtime identity. Only the
+    # explicit migration entry point may use DATABASE_URL (schema owner).
+    dsn_value=DATABASE_URL if migration else (RUNTIME_DATABASE_URL or DATABASE_URL)
+    if not migration and RAHEB_ENV=="production" and not RUNTIME_DATABASE_URL:
+        raise RuntimeError("Production requires RAHEB_RUNTIME_DATABASE_URL for all application database access.")
     if dsn_value:
         try:
             import psycopg
