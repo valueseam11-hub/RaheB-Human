@@ -174,10 +174,16 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             self.assertEqual([row["owner_id"] for row in evidence], [owner_a])
             consents = runtime.execute("SELECT id,user_id FROM consent").fetchall()
             self.assertEqual([(row["id"], row["user_id"]) for row in consents], [(consent_a, owner_a)])
-            self.assertEqual(runtime.execute("UPDATE consent SET granted=0 WHERE id=?", (consent_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("UPDATE representatives SET label='cross-tenant mutation' WHERE id=?", (rep_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("DELETE FROM representatives WHERE id=?", (rep_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("UPDATE knowledge SET title='cross-tenant mutation' WHERE id=?", (knowledge_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("DELETE FROM knowledge WHERE id=?", (knowledge_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("UPDATE tasks SET state='cross-tenant mutation' WHERE id=?", (task_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("DELETE FROM tasks WHERE id=?", (task_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("UPDATE evidence SET event_type='cross-tenant mutation' WHERE owner_id=?", (owner_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("DELETE FROM evidence WHERE owner_id=?", (owner_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("UPDATE consent SET granted=0 WHERE id=?", (consent_b,)).rowcount, 0)
+            self.assertEqual(runtime.execute("DELETE FROM consent WHERE id=?", (consent_b,)).rowcount, 0)
 
         # A forged owner_id cannot be used to create rows in any protected table.
         insert_attempts = [
