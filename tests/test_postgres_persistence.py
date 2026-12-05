@@ -18,6 +18,7 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
         dsn = os.environ.get("TEST_DATABASE_URL")
         if not dsn:
             raise RuntimeError("TEST_DATABASE_URL is required for PostgreSQL integration tests")
+        cls.original_database_url = api.DATABASE_URL
         api.DATABASE_URL = dsn
         api.init_db()
 
