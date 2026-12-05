@@ -17,12 +17,15 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.original_database_url = api.DATABASE_URL
+        cls.original_runtime_database_url = api.RUNTIME_DATABASE_URL
         dsn = os.environ["TEST_DATABASE_URL"]
+        runtime_dsn = os.environ["TEST_RUNTIME_DATABASE_URL"]
         api.DATABASE_URL = dsn
+        api.RUNTIME_DATABASE_URL = runtime_dsn
         api.init_db()
 
     def setUp(self):
-        with api.db() as con:
+        with api.db(migration=True) as con:
             for table in ("sessions", "evidence", "tasks", "knowledge", "representatives", "consent", "users"):
                 con.execute(f"DELETE FROM {table}")
         self.client = TestClient(api.app)
@@ -84,13 +87,45 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
         self.assertEqual(persisted.status_code, 200, persisted.text)
         self.assertEqual(persisted.json()[0]["state"], "HUMAN_REVIEWED_DRAFT")
 
+    def test_runtime_role_enforces_cross_tenant_isolation(self):
+        import uuid
+        import psycopg
+
+        owner_a, owner_b = str(uuid.uuid4()), str(uuid.uuid4())
+        rep_a, rep_b = str(uuid.uuid4()), str(uuid.uuid4())
+        now = api.iso_now()
+        with api.db(migration=True) as admin:
+            for owner_id, suffix in ((owner_a, "a"), (owner_b, "b")):
+                admin.execute(
+                    "INSERT INTO users(id,email,password_hash,created_at,disabled) VALUES(?,?,?,?,?)",
+                    (owner_id, f"rls-{suffix}-{owner_id}@example.test", "test-only", now, 0),
+                )
+                admin.execute(
+                    "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (rep_a if suffix == "a" else rep_b, owner_id, f"RLS {suffix}", "Test", 1, "DRAFT", "AI representative", now),
+                )
+
+        with api.db(owner_a) as runtime:
+            visible = runtime.execute("SELECT id FROM representatives").fetchall()
+            self.assertEqual([row["id"] for row in visible], [rep_a])
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                runtime.execute(
+                    "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), owner_b, "Cross-tenant write", "Test", 1, "DRAFT", "AI representative", now),
+                )
+
+        with api.db(owner_b) as runtime:
+            visible = runtime.execute("SELECT id FROM representatives").fetchall()
+            self.assertEqual([row["id"] for row in visible], [rep_b])
+
     @classmethod
     def tearDownClass(cls):
         if getattr(api, "DATABASE_URL", None):
-            with api.db() as con:
+            with api.db(migration=True) as con:
                 for table in ("sessions", "evidence", "tasks", "knowledge", "representatives", "consent", "users"):
                     con.execute(f"DELETE FROM {table}")
         api.DATABASE_URL = cls.original_database_url
+        api.RUNTIME_DATABASE_URL = cls.original_runtime_database_url
 
 
 if __name__ == "__main__":
