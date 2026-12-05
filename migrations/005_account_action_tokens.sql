@@ -15,3 +15,4 @@ CREATE INDEX IF NOT EXISTS idx_account_action_tokens_user_purpose
     ON account_action_tokens(user_id,purpose);
 CREATE INDEX IF NOT EXISTS idx_account_action_tokens_expiry
     ON account_action_tokens(expires_at);
+

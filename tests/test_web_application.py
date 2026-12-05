@@ -79,7 +79,10 @@ class WebApplicationTests(unittest.TestCase):
             versions=[row["version"] for row in con.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()]
-        self.assertEqual(versions,[1,2])
+        self.assertEqual(versions,[1,2,5])
+        with api.db() as con:
+            columns={row['name'] for row in con.execute('PRAGMA table_info(account_action_tokens)').fetchall()}
+        self.assertTrue({'token_digest','user_id','purpose','expires_at','consumed_at','invalidated_at'}.issubset(columns))
 
     def test_login_rate_limit_persists_failed_attempts(self):
         for attempt in range(api.AUTH_MAX_ATTEMPTS):
