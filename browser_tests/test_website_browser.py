@@ -208,7 +208,7 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertIn("Carry your capability with you", self.page.locator("#why-raheb").inner_text())
         self.assertIn("AI Foundations for Everyone", self.page.locator("#courses").inner_text())
         self.assertIn("Human-in-the-Loop Oversight", self.page.locator("#courses").inner_text())
-        self.assertIn("not currently externally accredited", self.page.locator("#courses").inner_text())
+        self.assertIn("not claiming external accreditation", self.page.locator("#courses").inner_text())
         self.assertIn("Universities and training providers", self.page.locator("#partners").inner_text())
         self.assertIn("We do not promise that AI will never change a job", self.page.locator("#partners").inner_text())
         course_cards = self.page.locator("#courses .course-grid article")
