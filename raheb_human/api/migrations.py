@@ -71,7 +71,7 @@ def apply_migrations() -> int:
 def assert_schema_current() -> None:
     files = _migration_files()
     if not DATABASE_URL:
-        files = [path for path in files if int(path.name.split("_", 1)[0]) < 3]
+        files = [path for path in files if int(path.name.split("_", 1)[0]) not in {3, 4}]
     with db() as con:
         try:
             rows = con.execute(
