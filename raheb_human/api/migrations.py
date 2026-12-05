@@ -21,6 +21,10 @@ def apply_migrations() -> int:
     files = _migration_files()
     if not files:
         raise RuntimeError("No database migration files were found.")
+    # Migration 003 is PostgreSQL-specific (RLS and role checks). SQLite is a
+    # development/test backend and must never pretend to exercise those controls.
+    if not DATABASE_URL:
+        files = [path for path in files if int(path.name.split("_", 1)[0]) < 3]
     applied_count = 0
     with db(migration=True) as con:
         con.execute(
@@ -64,6 +68,8 @@ def apply_migrations() -> int:
 
 def assert_schema_current() -> None:
     files = _migration_files()
+    if not DATABASE_URL:
+        files = [path for path in files if int(path.name.split("_", 1)[0]) < 3]
     with db() as con:
         try:
             rows = con.execute(
