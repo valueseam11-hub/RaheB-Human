@@ -79,7 +79,7 @@ class WebApplicationTests(unittest.TestCase):
             versions=[row["version"] for row in con.execute(
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()]
-        self.assertEqual(versions,[1,2])
+        self.assertEqual(versions,[1,2,5])
 
     def test_login_rate_limit_persists_failed_attempts(self):
         for attempt in range(api.AUTH_MAX_ATTEMPTS):
