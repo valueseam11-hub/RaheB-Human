@@ -22,7 +22,7 @@ def apply_migrations() -> int:
     if not files:
         raise RuntimeError("No database migration files were found.")
     applied_count = 0
-    with db() as con:
+    with db(migration=True) as con:
         con.execute(
             """CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
