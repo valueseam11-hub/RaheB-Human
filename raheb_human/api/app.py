@@ -15,6 +15,7 @@ APP_ROOT=Path(__file__).resolve().parents[2]
 WEB_ROOT=APP_ROOT/"web"
 DB_PATH=Path(os.environ.get("RAHEB_DB_PATH",APP_ROOT/"var"/"raheb-dev.sqlite3"))
 DATABASE_URL=os.environ.get("DATABASE_URL","").strip() or None
+RUNTIME_DATABASE_URL=os.environ.get("RAHEB_RUNTIME_DATABASE_URL","").strip() or None
 SESSION_COOKIE="raheb_session"
 SESSION_TTL=timedelta(hours=12)
 COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
@@ -26,6 +27,7 @@ PRODUCTION_CONFIGURED=(
     SESSION_PEPPER!="development-only-change-before-deployment"
     and len(SESSION_PEPPER)>=32
     and bool(DATABASE_URL)
+    and bool(RUNTIME_DATABASE_URL)
     and COOKIE_SECURE
 )
 app=FastAPI(title="RaheB Human API",version="0.1.0",description="Human-owned professional representative application API. No external agent actions are enabled.",docs_url="/api/docs",redoc_url=None)
@@ -75,13 +77,18 @@ class PostgresCompatConnection:
 
 @contextmanager
 def db(owner_id: str | None = None):
-    if DATABASE_URL:
+    # Schema migrations use DATABASE_URL (migration/admin identity). Authenticated
+    # tenant operations must use the separately provisioned least-privilege role.
+    dsn_value=RUNTIME_DATABASE_URL if owner_id is not None else DATABASE_URL
+    if owner_id is not None and RAHEB_ENV=="production" and not RUNTIME_DATABASE_URL:
+        raise RuntimeError("Production tenant operations require RAHEB_RUNTIME_DATABASE_URL.")
+    if dsn_value:
         try:
             import psycopg
             from psycopg.rows import dict_row
         except ImportError as exc:
             raise RuntimeError("DATABASE_URL is configured but psycopg is not installed.") from exc
-        dsn = DATABASE_URL
+        dsn = dsn_value
         if dsn.startswith("postgres://"):
             dsn = "postgresql://" + dsn[len("postgres://"):]
         with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10) as raw:
@@ -197,7 +204,9 @@ class ReviewIn(BaseModel):
 def startup():
     if RAHEB_ENV=="production":
         if not DATABASE_URL:
-            raise RuntimeError("Production requires DATABASE_URL; SQLite is not an accepted production database.")
+            raise RuntimeError("Production requires DATABASE_URL for migration/readiness; SQLite is not accepted.")
+        if not RUNTIME_DATABASE_URL:
+            raise RuntimeError("Production requires RAHEB_RUNTIME_DATABASE_URL for restricted tenant access.")
         if not COOKIE_SECURE:
             raise RuntimeError("Production requires RAHEB_COOKIE_SECURE=1 behind HTTPS.")
         if SESSION_PEPPER=="development-only-change-before-deployment" or len(SESSION_PEPPER)<32:
