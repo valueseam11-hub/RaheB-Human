@@ -71,7 +71,13 @@ class PostgresCompatConnection:
         # with internal semicolons. Send the entire migration as one simple-query
         # batch; never split SQL text on semicolons.
         if self.connection.__class__.__module__.startswith("psycopg"):
-            self.connection.execute(script, prepare=False)
+            # Keep the baseline schema portable while translating SQLite's
+            # AUTOINCREMENT primary key to PostgreSQL's native identity sequence.
+            postgres_script=script.replace(
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "BIGSERIAL PRIMARY KEY",
+            )
+            self.connection.execute(postgres_script, prepare=False)
             return
         # SQLite migration files use one semicolon-terminated statement per line.
         clean="\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
