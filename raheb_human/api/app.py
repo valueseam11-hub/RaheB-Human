@@ -328,8 +328,8 @@ def create_demo_session(request:Request,response:Response):
     existing_token=request.cookies.get(SESSION_COOKIE)
     with db() as con:
         # Expired synthetic sessions are cleaned up; cascading deletes remove their demo records.
-        expired=con.execute("SELECT id FROM users WHERE id LIKE 'demo-%' AND id IN (SELECT user_id FROM sessions WHERE expires_at<=?)",
-                            (iso_now(),)).fetchall()
+        expired=con.execute("SELECT id FROM users WHERE id LIKE ? AND id IN (SELECT user_id FROM sessions WHERE expires_at<=?)",
+                            ("demo-%",iso_now())).fetchall()
         for row in expired:
             con.execute("DELETE FROM users WHERE id=?",(row["id"],))
         if existing_token:
