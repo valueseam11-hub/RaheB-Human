@@ -126,6 +126,7 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
         rep_a, rep_b = str(uuid.uuid4()), str(uuid.uuid4())
         knowledge_a, knowledge_b = str(uuid.uuid4()), str(uuid.uuid4())
         task_a, task_b = str(uuid.uuid4()), str(uuid.uuid4())
+        consent_a, consent_b = str(uuid.uuid4()), str(uuid.uuid4())
         now = api.iso_now()
         with api.db(migration=True) as admin:
             for owner_id, suffix, rep_id in ((owner_a, "a", rep_a), (owner_b, "b", rep_b)):
@@ -153,11 +154,16 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
                     "INSERT INTO evidence(owner_id,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest) VALUES(?,?,?,?,?,?,?)",
                     (owner_id, "TEST", rep_id, "{}", now, "GENESIS", f"digest-{suffix}"),
                 )
+                admin.execute(
+                    "INSERT INTO consent(id,user_id,purpose,granted,document_version,document_hash,recorded_at) VALUES(?,?,?,?,?,?,?)",
+                    (consent_a if suffix == "a" else consent_b, owner_id, "service_processing", 1, "test-v1", "test-hash", now),
+                )
 
         # No owner context is a deny-by-default state: protected tables expose no rows.
         with api.db() as unscoped:
             for table in ("representatives", "knowledge", "tasks", "evidence"):
                 self.assertEqual(unscoped.execute(f"SELECT owner_id FROM {table}").fetchall(), [], table)
+            self.assertEqual(unscoped.execute("SELECT user_id FROM consent").fetchall(), [])
 
         # Owner A sees only A's records, even when the query omits an owner filter.
         with api.db(owner_a) as runtime:
@@ -166,6 +172,9 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
                 self.assertEqual([row["id"] for row in rows], [expected_id], table)
             evidence = runtime.execute("SELECT owner_id FROM evidence").fetchall()
             self.assertEqual([row["owner_id"] for row in evidence], [owner_a])
+            consents = runtime.execute("SELECT id,user_id FROM consent").fetchall()
+            self.assertEqual([(row["id"], row["user_id"]) for row in consents], [(consent_a, owner_a)])
+            self.assertEqual(runtime.execute("UPDATE consent SET granted=0 WHERE id=?", (consent_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("UPDATE knowledge SET title='cross-tenant mutation' WHERE id=?", (knowledge_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("DELETE FROM tasks WHERE id=?", (task_b,)).rowcount, 0)
             self.assertEqual(runtime.execute("DELETE FROM evidence WHERE owner_id=?", (owner_b,)).rowcount, 0)
@@ -176,6 +185,7 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             ("knowledge", "INSERT INTO knowledge(id,owner_id,representative_id,title,source_type,source_origin,content,content_digest,data_scope,version,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, rep_b, "forged", "SYNTHETIC", "test", "x", "x", "professional", 1, "PENDING_OWNER_REVIEW", now)),
             ("tasks", "INSERT INTO tasks(id,owner_id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, rep_b, "test", "x", "{}", "[]", "DRAFT", now)),
             ("evidence", "INSERT INTO evidence(owner_id,event_type,subject_id,payload_json,occurred_at,previous_digest,record_digest) VALUES(?,?,?,?,?,?,?)", (owner_b, "FORGED", rep_b, "{}", now, "GENESIS", str(uuid.uuid4()))),
+            ("consent", "INSERT INTO consent(id,user_id,purpose,granted,document_version,document_hash,recorded_at) VALUES(?,?,?,?,?,?,?)", (str(uuid.uuid4()), owner_b, "service_processing", 1, "test-v1", "test-hash", now)),
         ]
         for table, statement, parameters in insert_attempts:
             with self.subTest(table=table), api.db(owner_a) as runtime:
