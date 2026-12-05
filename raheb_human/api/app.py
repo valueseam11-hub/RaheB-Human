@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
-from fastapi import Depends,FastAPI,HTTPException,Request,Response
+from fastapi import BackgroundTasks,Depends,FastAPI,HTTPException,Request,Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel,Field
@@ -354,8 +354,18 @@ def _send_password_reset_email(recipient: str, raw_token: str) -> None:
         smtp.login(username,password)
         smtp.send_message(message)
 
+def _deliver_password_reset_email(recipient: str, raw_token: str) -> None:
+    """Send after the generic HTTP response; invalidate the token on any delivery failure."""
+    from .account_tokens import account_token_digest
+    try:
+        _send_password_reset_email(recipient,raw_token)
+    except Exception:
+        with db() as con:
+            con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE token_digest=? AND consumed_at IS NULL",
+                        (iso_now(),account_token_digest(raw_token,"password_reset",ACCOUNT_TOKEN_PEPPER)))
+
 @app.post("/api/auth/password-reset/request",status_code=202)
-def request_password_reset(body:PasswordResetRequestIn,request:Request):
+def request_password_reset(body:PasswordResetRequestIn,request:Request,background_tasks:BackgroundTasks):
     email=body.email.strip().lower()
     buckets=_auth_bucket_keys("password-reset:"+email,request)
     raw_token=None
@@ -377,12 +387,9 @@ def request_password_reset(body:PasswordResetRequestIn,request:Request):
                 con.execute("INSERT INTO account_action_tokens(token_digest,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?)",(token_digest,row["id"],"password_reset",expires.isoformat(),now))
         con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",((utcnow()-timedelta(days=1)).isoformat(),))
     if raw_token and recipient:
-        try:
-            _send_password_reset_email(recipient,raw_token)
-        except Exception:
-            from .account_tokens import account_token_digest
-            with db() as con:
-                con.execute("UPDATE account_action_tokens SET invalidated_at=? WHERE token_digest=? AND consumed_at IS NULL",(iso_now(),account_token_digest(raw_token,"password_reset",ACCOUNT_TOKEN_PEPPER)))
+        # SMTP latency and provider failures must not create a simple account-
+        # enumeration timing oracle. Delivery occurs after the same response.
+        background_tasks.add_task(_deliver_password_reset_email,recipient,raw_token)
     return PASSWORD_RESET_RESPONSE
 
 @app.post("/api/auth/password-reset/complete")
