@@ -140,3 +140,6 @@ This is a tested-policy target, not a production visual inspection system. Media
 RaheB Human's public mission, member value proposition, proposed Human-in-the-Loop Professional AI Oversight credential, partner programme, workforce commitments and international learning strategy are documented in [docs/RAHEB_HUMAN_PUBLIC_POSITIONING_AND_ACADEMY.md](docs/RAHEB_HUMAN_PUBLIC_POSITIONING_AND_ACADEMY.md).
 
 The credential described there is proposed and is not represented as externally accredited. Course completion alone is not treated as proof of competence. The public website describes the intended learning and product direction; it does not mean registration, personal-data ingestion, production AI execution or every course is already live.
+
+
+The detailed six-course learning outcomes, assessment blueprints, competency framework, credential integrity rules and continuing professional development model are defined in [docs/PROFESSIONAL_ACADEMY_CURRICULUM_V0.1.md](docs/PROFESSIONAL_ACADEMY_CURRICULUM_V0.1.md). These are curriculum specifications, not a claim that course delivery or credential issuance is already live.
