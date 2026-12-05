@@ -95,32 +95,40 @@ class WebApplicationTests(unittest.TestCase):
                          (api.utcnow()+api.SESSION_TTL).isoformat(),api.iso_now()))
         return user_id
 
-    def test_password_reset_request_is_generic_for_unknown_and_existing_accounts(self):
-        api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
-        for key,value in {
-            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
-            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
-            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
-        }.items():
-            with patch.dict("os.environ",{key:value}):
-                pass
-        with patch.dict("os.environ",{
-            "RAHEB_SMTP_HOST":"smtp.example.test","RAHEB_SMTP_USERNAME":"test",
-            "RAHEB_SMTP_PASSWORD":"test-only","RAHEB_EMAIL_FROM":"no-reply@example.test",
-            "RAHEB_PASSWORD_RESET_URL":"https://example.test/reset"
-        }):
-            self._create_password_reset_user()
+    def test_password_reset_request_queues_encrypted_email_for_worker(self):
+        import base64
+        from raheb_human.api import mail_worker
+        api.ACCOUNT_TOKEN_PEPPER='test-account-token-pepper-0123456789'
+        encryption_key=base64.urlsafe_b64encode(b'K'*32).decode('ascii')
+        self._create_password_reset_user()
+        env={
+            'RAHEB_MAIL_ENCRYPTION_KEY':encryption_key,
+            'RAHEB_SMTP_HOST':'smtp.example.test','RAHEB_SMTP_USERNAME':'test',
+            'RAHEB_SMTP_PASSWORD':'test-only','RAHEB_EMAIL_FROM':'no-reply@example.test',
+            'RAHEB_PASSWORD_RESET_URL':'https://example.test/reset'
+        }
+        with patch.dict('os.environ',env):
+            known=self.client.post('/api/auth/password-reset/request',json={'email':'reset@example.test'})
+            unknown=self.client.post('/api/auth/password-reset/request',json={'email':'missing@example.test'})
+            self.assertEqual(known.status_code,202)
+            self.assertEqual(unknown.status_code,202)
+            self.assertEqual(known.json(),unknown.json())
+            with api.db() as con:
+                queued=con.execute('SELECT id,recipient,encrypted_payload,token_digest,purpose FROM account_email_outbox').fetchall()
+            self.assertEqual(len(queued),1)
+            self.assertEqual(queued[0]['recipient'],'reset@example.test')
+            self.assertEqual(queued[0]['purpose'],'password_reset')
+            self.assertNotIn('token=',queued[0]['encrypted_payload'])
             sent=[]
-            with patch.object(api,"_send_password_reset_email",side_effect=lambda email,token:sent.append((email,token))):
-                known=self.client.post("/api/auth/password-reset/request",json={"email":"reset@example.test"})
-                unknown=self.client.post("/api/auth/password-reset/request",json={"email":"missing@example.test"})
-        self.assertEqual(known.status_code,202)
-        self.assertEqual(unknown.status_code,202)
-        self.assertEqual(known.json(),unknown.json())
-        self.assertEqual(len(sent),1)
-        self.assertEqual(sent[0][0],"reset@example.test")
-        self.assertNotIn(sent[0][1],str(api.db))
-
+            with patch.object(api,'_send_password_reset_email',side_effect=lambda email,token:sent.append((email,token))):
+                self.assertTrue(mail_worker.process_one())
+            self.assertEqual(len(sent),1)
+            self.assertEqual(sent[0][0],'reset@example.test')
+            with api.db() as con:
+                completed=con.execute('SELECT sent_at,recipient,encrypted_payload FROM account_email_outbox WHERE id=?',(queued[0]['id'],)).fetchone()
+            self.assertIsNotNone(completed['sent_at'])
+            self.assertEqual(completed['recipient'],'')
+            self.assertEqual(completed['encrypted_payload'],'')
     def test_password_reset_consumes_token_changes_password_and_revokes_sessions(self):
         from raheb_human.api.account_tokens import create_account_token
         api.ACCOUNT_TOKEN_PEPPER="test-account-token-pepper-0123456789"
