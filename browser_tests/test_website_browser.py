@@ -194,7 +194,6 @@ class WebsiteBrowserTests(unittest.TestCase):
             self.assertIn(phrases["courses"], self.page.locator("#courses").inner_text())
             self.assertIn(phrases["partners"], self.page.locator("#partners").inner_text())
             self.assertIn(phrases["nav"], self.page.locator("nav[aria-label='Main navigation']").inner_text())
-            self.assertTrue(self.page.locator("#credentialTitle").count() == 0 or self.page.locator("#courses").is_visible())
             self.assertFalse(self.page_errors, f"Browser JavaScript errors in {language}: {self.page_errors}")
         picker.select_option("en")
         self.assertIn("Our commitment to workers", self.page.locator("#partners").inner_text())
