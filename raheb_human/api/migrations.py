@@ -103,3 +103,7 @@ def assert_schema_current() -> None:
 def migrate_database() -> None:
     count = apply_migrations()
     print(f"Database migration check complete; {count} migration(s) applied.")
+
+
+if __name__ == "__main__":
+    migrate_database()
