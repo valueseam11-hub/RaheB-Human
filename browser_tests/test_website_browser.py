@@ -208,10 +208,15 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertIn("Carry your capability with you", self.page.locator("#why-raheb").inner_text())
         self.assertIn("AI Foundations for Everyone", self.page.locator("#courses").inner_text())
         self.assertIn("Human-in-the-Loop Oversight", self.page.locator("#courses").inner_text())
-        self.assertIn("proposed RaheB Human credential", self.page.locator("#courses").inner_text())
-        self.assertIn("not claiming external accreditation", self.page.locator("#courses").inner_text())
+        self.assertIn("not currently externally accredited", self.page.locator("#courses").inner_text())
         self.assertIn("Universities and training providers", self.page.locator("#partners").inner_text())
         self.assertIn("We do not promise that AI will never change a job", self.page.locator("#partners").inner_text())
+        course_cards = self.page.locator("#courses .course-grid article")
+        self.assertEqual(course_cards.count(), 6)
+        for code in ["RH-101", "RH-201", "RH-301", "RH-401", "RH-501", "RH-601"]:
+            self.assertIn(code, self.page.locator("#courses").inner_text())
+        self.assertIn("Course status:", self.page.locator("#courses").inner_text())
+        self.assertIn("not yet open", self.page.locator("#courses").inner_text())
         missing = self.page.locator("a[href^='#']").evaluate_all(
             "(links) => links.map(a => a.getAttribute('href')).filter(h => h.length > 1 && !document.getElementById(h.slice(1)))"
         )
