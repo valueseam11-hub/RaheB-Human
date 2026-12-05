@@ -1,6 +1,6 @@
 """RaheB Human web/API application. Development reference; not production-hardened."""
 from __future__ import annotations
-import hashlib,hmac,json,os,secrets,sqlite3
+import hashlib,hmac,ipaddress,json,os,secrets,sqlite3
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
@@ -21,7 +21,7 @@ COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
 AGREEMENT_PATH=Path(os.environ.get("RAHEB_AGREEMENT_PATH",APP_ROOT/"legal"/"service-agreement.md"))
 PRIVACY_PATH=Path(os.environ.get("RAHEB_PRIVACY_PATH",APP_ROOT/"legal"/"privacy-notice.md"))
 SESSION_PEPPER=os.environ.get("RAHEB_SESSION_PEPPER","development-only-change-before-deployment")
-RAHEB_ENV=os.environ.get("RAHEB_ENV","development").strip().lower()
+RAHEB_ENV=os.environ.get("RAHEB_ENV",os.environ.get("RAILWAY_ENVIRONMENT_NAME","development")).strip().lower()
 PRODUCTION_CONFIGURED=(
     SESSION_PEPPER!="development-only-change-before-deployment"
     and len(SESSION_PEPPER)>=32
@@ -219,52 +219,68 @@ AUTH_WINDOW=timedelta(minutes=15)
 AUTH_MAX_ATTEMPTS=8
 
 def _auth_bucket_keys(email:str,request:Request)->list[str]:
-    forwarded=request.headers.get("x-forwarded-for","").split(",",1)[0].strip()
     client_ip=request.client.host if request.client else "unknown"
-    ip=forwarded if forwarded and os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1" else client_ip
-    # Separate account+IP and IP-only buckets resist both targeted guessing and
-    # high-volume attacks against many accounts from one network address.
-    values=[f"account|{email.strip().lower()}|{ip}",f"network|{ip}"]
+    # Forwarded addresses are trusted only when the immediate peer is in the
+    # operator-supplied proxy allowlist. Never trust arbitrary X-Forwarded-For.
+    forwarded=request.headers.get("x-forwarded-for","").split(",",1)[0].strip()
+    trusted=False
+    if forwarded and os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1":
+        try:
+            peer=ipaddress.ip_address(client_ip)
+            networks=[ipaddress.ip_network(v.strip(),strict=False) for v in os.environ.get("RAHEB_TRUSTED_PROXY_CIDRS","").split(",") if v.strip()]
+            trusted=any(peer in network for network in networks)
+            if trusted:
+                client_ip=str(ipaddress.ip_address(forwarded))
+        except ValueError:
+            trusted=False
+    values=[f"account|{email.strip().lower()}|{client_ip}",f"network|{client_ip}"]
     return [hmac.new(SESSION_PEPPER.encode(),v.encode(),hashlib.sha256).hexdigest() for v in values]
 
-def _check_auth_rate_limit(con,bucket_keys:list[str])->None:
-    now=utcnow()
-    for bucket_key in bucket_keys:
-        row=con.execute("SELECT window_started_at,attempts FROM auth_rate_limits WHERE bucket_key=?",(bucket_key,)).fetchone()
-        if row and datetime.fromisoformat(row["window_started_at"])+AUTH_WINDOW>now and int(row["attempts"])>=AUTH_MAX_ATTEMPTS:
-            raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
-
-def _record_auth_failure(con,bucket_keys:list[str])->None:
+def _reserve_auth_attempts(con,bucket_keys:list[str])->bool:
+    """Atomically reserve an attempt in each bucket; return whether any is over limit."""
     now=iso_now()
     cutoff=(utcnow()-AUTH_WINDOW).isoformat()
+    blocked=False
     for bucket_key in bucket_keys:
-        con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
-                       ON CONFLICT(bucket_key) DO UPDATE SET
-                       window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
-                       attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END""",
-                    (bucket_key,now,cutoff,cutoff))
+        row=con.execute("""INSERT INTO auth_rate_limits(bucket_key,window_started_at,attempts) VALUES(?,?,1)
+                           ON CONFLICT(bucket_key) DO UPDATE SET
+                           window_started_at=CASE WHEN auth_rate_limits.window_started_at < ? THEN excluded.window_started_at ELSE auth_rate_limits.window_started_at END,
+                           attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END
+                           RETURNING attempts""",
+                        (bucket_key,now,cutoff,cutoff)).fetchone()
+        if int(row["attempts"])>AUTH_MAX_ATTEMPTS:
+            blocked=True
+    return blocked
 
 @app.post("/api/auth/login")
 def login(body:LoginIn,request:Request,response:Response):
     email=body.email.strip().lower()
     buckets=_auth_bucket_keys(email,request)
     failure=False
+    blocked=False
     authenticated_user=None
     expires=None
     token=None
     with db() as con:
-        _check_auth_rate_limit(con,buckets)
-        row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
-        if not row or not password_matches(body.password,row["password_hash"]):
-            _record_auth_failure(con,buckets)
-            failure=True
-        else:
-            con.execute("DELETE FROM auth_rate_limits WHERE bucket_key IN (?,?)",tuple(buckets))
-            token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
-            con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
-            con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
-            authenticated_user={"id":row["id"],"email":row["email"]}
-    # Raise only after leaving the transaction: failed-attempt counters must commit.
+        blocked=_reserve_auth_attempts(con,buckets)
+        if not blocked:
+            row=con.execute("SELECT * FROM users WHERE email=? AND disabled=0",(email,)).fetchone()
+            if not row or not password_matches(body.password,row["password_hash"]):
+                failure=True
+            else:
+                # Upgrade legacy PBKDF2 hashes to Argon2id after successful authentication.
+                if not row["password_hash"].startswith("$argon2"):
+                    con.execute("UPDATE users SET password_hash=? WHERE id=?",(password_hash(body.password),row["id"]))
+                con.execute("DELETE FROM auth_rate_limits WHERE bucket_key IN (?,?)",tuple(buckets))
+                token=secrets.token_urlsafe(48);expires=utcnow()+SESSION_TTL
+                con.execute("DELETE FROM sessions WHERE expires_at<=?",(iso_now(),))
+                con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",(session_token_digest(token),row["id"],expires.isoformat(),iso_now()))
+                authenticated_user={"id":row["id"],"email":row["email"]}
+        # Bound storage growth from abandoned login attempts.
+        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",(utcnow()-timedelta(days=1)).isoformat())
+    # These responses occur after transaction commit so abuse counters persist.
+    if blocked:
+        raise HTTPException(status_code=429,detail="Too many sign-in attempts. Try again later.")
     if failure:
         raise HTTPException(status_code=401,detail="Email or password is incorrect")
     response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",max_age=int(SESSION_TTL.total_seconds()),path="/")
