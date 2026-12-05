@@ -14,7 +14,7 @@ on:
     paths:
       - "web/**"
       - "raheb_human/api/**"
-      - "tests/test_website_browser.py"
+      - "browser_tests/**"
       - "requirements.txt"
       - ".github/workflows/website-browser-ci.yml"
 
