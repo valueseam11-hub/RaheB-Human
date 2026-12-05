@@ -21,7 +21,13 @@ COOKIE_SECURE=os.environ.get("RAHEB_COOKIE_SECURE","0")=="1"
 AGREEMENT_PATH=Path(os.environ.get("RAHEB_AGREEMENT_PATH",APP_ROOT/"legal"/"service-agreement.md"))
 PRIVACY_PATH=Path(os.environ.get("RAHEB_PRIVACY_PATH",APP_ROOT/"legal"/"privacy-notice.md"))
 SESSION_PEPPER=os.environ.get("RAHEB_SESSION_PEPPER","development-only-change-before-deployment")
-PRODUCTION_CONFIGURED=SESSION_PEPPER!="development-only-change-before-deployment"
+RAHEB_ENV=os.environ.get("RAHEB_ENV","development").strip().lower()
+PRODUCTION_CONFIGURED=(
+    SESSION_PEPPER!="development-only-change-before-deployment"
+    and len(SESSION_PEPPER)>=32
+    and bool(DATABASE_URL)
+    and COOKIE_SECURE
+)
 app=FastAPI(title="RaheB Human API",version="0.1.0",description="Human-owned professional representative application API. No external agent actions are enabled.",docs_url="/api/docs",redoc_url=None)
 
 @app.middleware("http")
@@ -183,6 +189,15 @@ class ReviewIn(BaseModel):
 
 @app.on_event("startup")
 def startup():
+    if RAHEB_ENV=="production":
+        if not DATABASE_URL:
+            raise RuntimeError("Production requires DATABASE_URL; SQLite is not an accepted production database.")
+        if not COOKIE_SECURE:
+            raise RuntimeError("Production requires RAHEB_COOKIE_SECURE=1 behind HTTPS.")
+        if SESSION_PEPPER=="development-only-change-before-deployment" or len(SESSION_PEPPER)<32:
+            raise RuntimeError("Production requires a high-entropy RAHEB_SESSION_PEPPER of at least 32 characters.")
+        if os.environ.get("RAHEB_TRUST_PROXY_HEADERS")=="1" and not os.environ.get("RAHEB_TRUSTED_PROXY_CIDRS"):
+            raise RuntimeError("Proxy headers cannot be trusted without an explicit trusted-proxy allowlist.")
     if DATABASE_URL:
         from .migrations import assert_schema_current
         assert_schema_current()
