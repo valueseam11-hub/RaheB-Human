@@ -64,7 +64,7 @@ def claim_one():
                SET locked_until=?,lock_token=?
                WHERE id=? AND sent_at IS NULL AND failed_at IS NULL
                  AND (locked_until IS NULL OR locked_until<=?)
-               RETURNING id,recipient,encrypted_payload,purpose,attempts,lock_token""",
+               RETURNING id,recipient,encrypted_payload,token_digest,purpose,attempts,lock_token""",
             (lease_until, lock_token, row["id"], now_text),
         ).fetchone()
         if not claimed:
@@ -118,11 +118,6 @@ def process_one() -> bool:
         return False
     try:
         raw_token = decrypt_payload(item["id"], item["encrypted_payload"])
-        item["lock_token"] = item.pop("lock_token", None)
-        # Digest is safe to keep in memory and is used only for terminal invalidation.
-        item["token_digest"] = account_token_digest(
-            raw_token, item["purpose"], os.environ.get("RAHEB_ACCOUNT_TOKEN_PEPPER", "")
-        )
         api._send_password_reset_email(item["recipient"], raw_token)
         _finish_success(item)
     except Exception as exc:
