@@ -235,6 +235,25 @@ class WebApplicationTests(unittest.TestCase):
         response=self.client.post("/api/demo/session",json={},headers={"sec-fetch-site":"cross-site"})
         self.assertEqual(response.status_code,403)
 
+    def test_https_same_host_origin_is_accepted_behind_tls_terminating_proxy(self):
+        # TestClient uses an internal http base URL by default. Railway's public
+        # browser request is https, while the Host authority remains unchanged.
+        response=self.client.post(
+            "/api/demo/session",
+            json={},
+            headers={"origin":"https://testserver","host":"testserver"},
+        )
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()["mode"],"synthetic_demo")
+
+    def test_foreign_origin_is_rejected_even_when_scheme_is_https(self):
+        response=self.client.post(
+            "/api/demo/session",
+            json={},
+            headers={"origin":"https://attacker.example","host":"testserver"},
+        )
+        self.assertEqual(response.status_code,403)
+
     def test_demo_session_deletion_removes_owner_data(self):
         self.demo_session()
         rep=self.client.post("/api/representatives",json={
