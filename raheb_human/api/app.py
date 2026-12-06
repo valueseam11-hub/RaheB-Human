@@ -288,6 +288,7 @@ def get_legal_status():return legal_status()
 def register(_:RegisterIn):raise HTTPException(status_code=403,detail="Account creation is disabled until the approved service agreement and privacy notice are published and reviewed.")
 AUTH_WINDOW=timedelta(minutes=15)
 AUTH_MAX_ATTEMPTS=8
+DEMO_SESSION_MAX_ATTEMPTS=5
 
 def _auth_bucket_keys(email:str,request:Request)->list[str]:
     client_ip=request.client.host if request.client else "unknown"
@@ -307,7 +308,7 @@ def _auth_bucket_keys(email:str,request:Request)->list[str]:
     values=[f"account|{email.strip().lower()}|{client_ip}",f"network|{client_ip}"]
     return [hmac.new(SESSION_PEPPER.encode(),v.encode(),hashlib.sha256).hexdigest() for v in values]
 
-def _reserve_auth_attempts(con,bucket_keys:list[str])->bool:
+def _reserve_auth_attempts(con,bucket_keys:list[str],max_attempts:int=AUTH_MAX_ATTEMPTS)->bool:
     """Atomically reserve an attempt in each bucket; return whether any is over limit."""
     now=iso_now()
     cutoff=(utcnow()-AUTH_WINDOW).isoformat()
@@ -319,7 +320,7 @@ def _reserve_auth_attempts(con,bucket_keys:list[str])->bool:
                            attempts=CASE WHEN auth_rate_limits.window_started_at < ? THEN 1 ELSE auth_rate_limits.attempts+1 END
                            RETURNING attempts""",
                         (bucket_key,now,cutoff,cutoff)).fetchone()
-        if int(row["attempts"])>AUTH_MAX_ATTEMPTS:
+        if int(row["attempts"])>max_attempts:
             blocked=True
     return blocked
 
@@ -468,12 +469,8 @@ def me(user=Depends(session_user)):return {"user":user,"authenticated":True}
 def create_demo_session(request:Request,response:Response):
     """Create or resume an isolated short-lived workspace populated only with server fixtures."""
     existing_token=request.cookies.get(SESSION_COOKIE)
+    blocked=False
     with db() as con:
-        # Expired synthetic sessions are cleaned up; cascading deletes remove their demo records.
-        expired=con.execute("SELECT id FROM users WHERE id LIKE ? AND id IN (SELECT user_id FROM sessions WHERE expires_at<=?)",
-                            ("demo-%",iso_now())).fetchall()
-        for row in expired:
-            con.execute("DELETE FROM users WHERE id=?",(row["id"],))
         if existing_token:
             existing=con.execute("SELECT u.id,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0",
                                  (session_token_digest(existing_token),)).fetchone()
@@ -483,18 +480,35 @@ def create_demo_session(request:Request,response:Response):
                                     max_age=remaining,path="/")
                 return {"authenticated":True,"mode":"synthetic_demo","expires_at":existing["expires_at"],
                         "resumed":True,"notice":"Resumed your temporary synthetic-only workspace. Do not enter personal, employer or client information."}
-        uid="demo-"+str(uuid4())
-        email=uid+"@demo.rahebhuman.invalid"
-        token=secrets.token_urlsafe(48)
-        expires=utcnow()+timedelta(hours=2)
-        con.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)",
-                    (uid,email,password_hash(secrets.token_urlsafe(32)),iso_now()))
-        con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
-                    (session_token_digest(token),uid,expires.isoformat(),iso_now()))
-    response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
-                        max_age=7200,path="/")
-    return {"authenticated":True,"mode":"synthetic_demo","expires_at":expires.isoformat(),"resumed":False,
-            "notice":"Temporary synthetic-only workspace. Do not enter personal, employer or client information."}
+
+        # Limit creation of new anonymous demo identities. Existing valid sessions
+        # can resume without consuming another slot. Buckets are HMACed and use
+        # forwarded IP data only when the immediate peer is explicitly trusted.
+        buckets=_auth_bucket_keys("demo-session",request)
+        blocked=_reserve_auth_attempts(con,buckets,DEMO_SESSION_MAX_ATTEMPTS)
+        if not blocked:
+            # Expired synthetic sessions are cleaned up; cascading deletes remove their demo records.
+            expired=con.execute("SELECT id FROM users WHERE id LIKE ? AND id IN (SELECT user_id FROM sessions WHERE expires_at<=?)",
+                                ("demo-%",iso_now())).fetchall()
+            for row in expired:
+                con.execute("DELETE FROM users WHERE id=?",(row["id"],))
+            uid="demo-"+str(uuid4())
+            email=uid+"@demo.rahebhuman.invalid"
+            token=secrets.token_urlsafe(48)
+            expires=utcnow()+timedelta(hours=2)
+            con.execute("INSERT INTO users(id,email,password_hash,created_at) VALUES(?,?,?,?)",
+                        (uid,email,password_hash(secrets.token_urlsafe(32)),iso_now()))
+            con.execute("INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                        (session_token_digest(token),uid,expires.isoformat(),iso_now()))
+            response.set_cookie(SESSION_COOKIE,token,httponly=True,secure=COOKIE_SECURE,samesite="strict",
+                                max_age=7200,path="/")
+            result={"authenticated":True,"mode":"synthetic_demo","expires_at":expires.isoformat(),"resumed":False,
+                    "notice":"Temporary synthetic-only workspace. Do not enter personal, employer or client information."}
+        con.execute("DELETE FROM auth_rate_limits WHERE window_started_at<?",
+                    ((utcnow()-timedelta(days=1)).isoformat(),))
+    if blocked:
+        raise HTTPException(status_code=429,detail="Temporary demo session limit reached. Try again later.")
+    return result
 
 @app.delete("/api/demo/session")
 def end_demo_session(request:Request,response:Response):
