@@ -360,5 +360,6 @@ class WebApplicationTests(unittest.TestCase):
         finally:
             api.RAHEB_ENV=original
 
-    if __name__=="__main__":
+
+if __name__ == "__main__":
     unittest.main()
