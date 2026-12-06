@@ -220,5 +220,29 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
         api.RUNTIME_DATABASE_URL = cls.original_runtime_database_url
 
 
-if __name__ == "__main__":
+    def test_concurrent_audit_appends_preserve_one_linear_owner_chain(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import uuid
+
+        owner_id = "audit-concurrency-" + str(uuid.uuid4())
+        now = api.iso_now()
+        with api.db(migration=True) as admin:
+            admin.execute(
+                "INSERT INTO users(id,email,password_hash,created_at,disabled) VALUES(?,?,?,?,?)",
+                (owner_id, owner_id + "@example.test", "test-only", now, 0),
+            )
+
+        def append_record(index):
+            with api.db(owner_id) as runtime:
+                api.audit(runtime, owner_id, "CONCURRENT_TEST", f"event-{index}", {"index": index})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(append_record, range(24)))
+
+        with api.db(owner_id) as runtime:
+            self.assertTrue(api.verify_evidence(runtime, owner_id))
+            count = runtime.execute("SELECT COUNT(*) AS n FROM evidence WHERE owner_id=?", (owner_id,)).fetchone()["n"]
+        self.assertEqual(count, 24)
+
+    if __name__ == "__main__":
     unittest.main(verbosity=2)

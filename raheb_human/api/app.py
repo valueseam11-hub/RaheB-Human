@@ -74,6 +74,16 @@ async def security_headers_and_origin_guard(request:Request,call_next):
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"]="camera=(), microphone=(), geolocation=()"
+    response.headers["X-Permitted-Cross-Domain-Policies"]="none"
+    response.headers["Cross-Origin-Opener-Policy"]="same-origin"
+    if RAHEB_ENV=="production":
+        response.headers["Strict-Transport-Security"]="max-age=31536000"
+    if request.url.path=="/app" or request.url.path.startswith("/api/"):
+        # Workspace and API responses can contain owner-scoped records. Never let
+        # browsers or intermediary caches retain them beyond the active session.
+        response.headers["Cache-Control"]="private, no-store, max-age=0"
+        response.headers["Pragma"]="no-cache"
+        response.headers["Expires"]="0"
     return response
 
 class PostgresCompatConnection:
@@ -158,6 +168,11 @@ def init_db():
 
 
 def audit(con,owner_id,event,subject,payload):
+    # Serialize per-owner appends in PostgreSQL. Without a transaction-scoped
+    # lock, concurrent writers can read the same previous digest and fork the
+    # supposedly linear evidence chain.
+    if isinstance(con,PostgresCompatConnection):
+        con.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",(owner_id,))
     row=con.execute("SELECT record_digest FROM evidence WHERE owner_id=? ORDER BY seq DESC LIMIT 1",(owner_id,)).fetchone()
     previous=row["record_digest"] if row else "GENESIS";occurred=iso_now()
     body={"owner_id":owner_id,"event_type":event,"subject_id":subject,"payload":payload,"occurred_at":occurred,"previous_digest":previous}

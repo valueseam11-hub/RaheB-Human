@@ -344,5 +344,21 @@ class WebApplicationTests(unittest.TestCase):
         self.assertEqual(row['encrypted_payload'],'')
         self.assertIsNotNone(token['invalidated_at'])
 
-if __name__=="__main__":
+    def test_private_workspace_and_api_responses_are_not_cacheable_and_production_uses_hsts(self):
+        original=api.RAHEB_ENV
+        try:
+            api.RAHEB_ENV="development"
+            for path in ("/app","/api/public-config"):
+                response=self.client.get(path)
+                self.assertIn("no-store",response.headers.get("cache-control",""))
+                self.assertEqual(response.headers.get("pragma"),"no-cache")
+            api.RAHEB_ENV="production"
+            response=self.client.get("/app")
+            self.assertIn("max-age=31536000",response.headers.get("strict-transport-security",""))
+            self.assertEqual(response.headers.get("x-permitted-cross-domain-policies"),"none")
+            self.assertEqual(response.headers.get("cross-origin-opener-policy"),"same-origin")
+        finally:
+            api.RAHEB_ENV=original
+
+    if __name__=="__main__":
     unittest.main()
