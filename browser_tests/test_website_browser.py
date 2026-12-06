@@ -273,5 +273,16 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertFalse(self.page_errors, f"Workspace JavaScript errors: {self.page_errors}")
 
 
-if __name__ == "__main__":
+    def test_workspace_discloses_server_storage_and_allows_explicit_demo_deletion(self):
+        self.page.on("dialog", lambda dialog: dialog.accept())
+        self.page.goto(self.base_url + "/app", wait_until="domcontentloaded")
+        self.page.get_by_text("Temporary demo records you submit are stored server-side.").wait_for()
+        end_button = self.page.get_by_role("button", name="End preview and delete synthetic data")
+        self.assertTrue(end_button.is_visible())
+        end_button.click()
+        self.assertIn("Preview ended. Start a new preview", self.page.locator("#demo-status").inner_text())
+        self.assertTrue(self.page.get_by_text("Temporary synthetic records were deleted.").count())
+        self.assertTrue(self.page.locator("#create-rep").is_disabled())
+
+    if __name__ == "__main__":
     unittest.main(verbosity=2)
