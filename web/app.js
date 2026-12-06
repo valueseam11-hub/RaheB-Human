@@ -5,11 +5,16 @@ let task=null;
 async function api(path,options={}){const response=await fetch(path,{...options,credentials:"same-origin",headers:{"Content-Type":"application/json",...(options.headers||{})}});const body=await response.json().catch(()=>({}));if(!response.ok){const detail=body.detail;const message=Array.isArray(detail)?detail.map(item=>item.msg||JSON.stringify(item)).join("; "):detail&&typeof detail==="object"?(detail.message||JSON.stringify(detail)):detail;throw new Error(message||"Request failed ("+response.status+")");}return body;}
 function showError(target,error){$(target).innerHTML='<p class="error">'+escapeHtml(error.message)+'</p>';}
 async function startDemo(){try{const session=await api("/api/demo/session",{method:"POST",body:"{}"});$("demo-status").textContent="Temporary synthetic-only session active · expires "+new Date(session.expires_at).toLocaleTimeString();return true;}catch(error){$("demo-status").textContent="Preview session unavailable: "+error.message;return false;}}const demoReady=startDemo();
+const endDemoButton=$("end-demo");
+if(endDemoButton)endDemoButton.disabled=true;
 function renderRepresentative(){ $("rep-result").innerHTML=representative?"<strong>"+escapeHtml(representative.label)+"</strong><p>"+escapeHtml(representative.profession)+"</p><p>"+escapeHtml(representative.ai_disclosure)+"</p><b>State: "+escapeHtml(representative.state)+"</b><p>Draft only. No model, authority or external actions are enabled.</p>":'<p class="empty">No representative created yet.</p>'; }
 async function hydrateWorkspace(){try{const [reps,sources,tasks]=await Promise.all([api("/api/representatives"),api("/api/knowledge"),api("/api/tasks")]);representative=reps[0]||null;renderRepresentative();knowledge=representative?sources.filter(item=>item.representative_id===representative.id):[];renderKnowledge();if(representative&&tasks.length){const saved=tasks.find(item=>item.representative_id===representative.id);if(saved){const draft=typeof saved.draft_json==="string"?JSON.parse(saved.draft_json):saved.draft_json;task={...saved,...draft,source_refs:saved.source_refs||[]};renderTask();}}}catch(error){showError("rep-result",error);}}
-demoReady.then(ok=>{if(ok)hydrateWorkspace();});
+demoReady.then(ok=>{if(endDemoButton)endDemoButton.disabled=!ok;if(ok)hydrateWorkspace();});
 $("end-demo")?.addEventListener("click",async()=>{
+ if(!(await demoReady)){showError("demo-status",new Error("Synthetic preview session is unavailable. Refresh the page to retry."));return;}
  if(!window.confirm("End this preview and permanently delete its temporary synthetic records?"))return;
+ const button=$("end-demo");
+ if(button)button.disabled=true;
  try{
   await api("/api/demo/session",{method:"DELETE",body:"{}"});
   representative=null;knowledge=[];task=null;
@@ -17,7 +22,10 @@ $("end-demo")?.addEventListener("click",async()=>{
   $("task-result").innerHTML='<p class="empty">Preview ended. Temporary synthetic records were deleted.</p>';
   $("demo-status").textContent="Preview ended. Start a new preview by refreshing this page.";
   ["create-rep","add-knowledge","submit-task","end-demo"].forEach(id=>{const control=$(id);if(control)control.disabled=true;});
- }catch(error){showError("demo-status",error);}
+ }catch(error){
+  showError("demo-status",error);
+  if(button)button.disabled=false;
+ }
 });
 $("create-rep").addEventListener("click",async()=>{try{if(!(await demoReady))throw new Error("Synthetic preview session is unavailable. Refresh the page to retry.");const result=await api("/api/representatives",{method:"POST",body:JSON.stringify({label:$("repname").value.trim()||"My Professional Representative",profession:$("profession").value})});representative=result;renderRepresentative();}catch(error){showError("rep-result",error);}});
 $("add-knowledge").addEventListener("click",async()=>{if(!representative){$("knowledge-list").textContent="Create your preview representative first.";return;}try{if(!(await demoReady))throw new Error("Synthetic preview session is unavailable. Refresh the page to retry.");const customTitle=$("custom-source-title").value.trim(),customContent=$("custom-source-content").value.trim();if(Boolean(customTitle)!==Boolean(customContent))throw new Error("For a custom source, enter both its title and content, or leave both blank to use a built-in fixture.");const payload={representative_id:representative.id};if(customTitle){payload.title=customTitle;payload.content=customContent;}else{payload.fixture_id=$("sample-knowledge").value;}const result=await api("/api/knowledge",{method:"POST",body:JSON.stringify(payload)});knowledge.push(result);renderKnowledge();}catch(error){showError("knowledge-list",error);}});
