@@ -230,7 +230,9 @@ class RepresentativeIn(BaseModel):
     profession:str=Field(min_length=2,max_length=100)
 class KnowledgeIn(BaseModel):
     representative_id:str
-    fixture_id:str=Field(pattern="^(month_end|reporting|controls)$")
+    fixture_id:str|None=Field(default=None,pattern="^(month_end|reporting|controls)$")
+    title:str|None=Field(default=None,min_length=3,max_length=120)
+    content:str|None=Field(default=None,min_length=20,max_length=10000)
 class TaskIn(BaseModel):
     representative_id:str
     task_type:str=Field(pattern="^(reconciliation_checklist|management_report_outline|control_summary)$")
@@ -519,7 +521,17 @@ def submit_knowledge(body:KnowledgeIn,user=Depends(session_user)):
         raise HTTPException(status_code=403,detail="Personal knowledge ingestion remains disabled until approved legal documents and persistent-memory consent controls are published.")
     with db(user["id"]) as con:
         owned_rep(con,user["id"],body.representative_id)
-        title,content=DEMO_FIXTURES[body.fixture_id]
+        if body.title is not None or body.content is not None:
+            if body.title is None or body.content is None:
+                raise HTTPException(status_code=422,detail="Provide both a synthetic source title and content, or select a built-in fixture.")
+            title=body.title.strip()
+            content=body.content.strip()
+            if len(title)<3 or len(content)<20:
+                raise HTTPException(status_code=422,detail="Synthetic source title or content is too short.")
+        elif body.fixture_id:
+            title,content=DEMO_FIXTURES[body.fixture_id]
+        else:
+            raise HTTPException(status_code=422,detail="Select a built-in synthetic source or provide both a title and content.")
         kid=str(uuid4());content_digest=digest(content)
         row=con.execute("SELECT COALESCE(MAX(version),0)+1 AS next FROM knowledge WHERE owner_id=? AND title=?",(user["id"],title)).fetchone()
         version=row["next"]
@@ -565,11 +577,24 @@ def create_task(body:TaskIn,user=Depends(session_user)):
                        VALUES(?,?,?,?,?,?,?,?,?)""",
                     (tid,user["id"],body.representative_id,body.task_type,body.request_text,json.dumps(draft),json.dumps(source_ids),"AWAITING_HUMAN_REVIEW",iso_now()))
         audit(con,user["id"],"DEMO_TASK_DRAFT_CREATED",tid,{"task_type":body.task_type,"source_ids":source_ids,"state":"AWAITING_HUMAN_REVIEW"})
-    return {"id":tid,**draft,"source_ids":source_ids,"state":"AWAITING_HUMAN_REVIEW"}
+    source_refs=[{"id":row["id"],"title":row["title"],"version":row["version"],"content_digest":row["content_digest"]} for row in sources]
+    return {"id":tid,**draft,"source_ids":source_ids,"source_refs":source_refs,"state":"AWAITING_HUMAN_REVIEW"}
 @app.get("/api/tasks")
 def list_tasks(user=Depends(session_user)):
-    with db(user["id"]) as con:rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
-    return [dict(row) for row in rows]
+    with db(user["id"]) as con:
+        rows=con.execute("SELECT id,representative_id,task_type,request_text,draft_json,source_ids_json,state,created_at,reviewed_at,review_note FROM tasks WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+        result=[]
+        for row in rows:
+            item=dict(row)
+            source_ids=json.loads(item["source_ids_json"])
+            if source_ids:
+                placeholders=",".join("?" for _ in source_ids)
+                refs=con.execute("SELECT id,title,version,content_digest FROM knowledge WHERE owner_id=? AND id IN ("+placeholders+") ORDER BY created_at",(user["id"],*source_ids)).fetchall()
+            else:
+                refs=[]
+            item["source_refs"]=[dict(source) for source in refs]
+            result.append(item)
+    return result
 @app.post("/api/tasks/{task_id}/review")
 def review_task(task_id:str,body:ReviewIn,user=Depends(session_user)):
     with db(user["id"]) as con:

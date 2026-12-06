@@ -231,6 +231,42 @@ class WebApplicationTests(unittest.TestCase):
         self.assertTrue(evidence.json()["integrity_valid"])
         self.assertGreaterEqual(len(evidence.json()["records"]),4)
 
+    def test_custom_synthetic_knowledge_is_pending_and_owner_scoped(self):
+        self.demo_session()
+        rep=self.client.post("/api/representatives",json={"label":"Synthetic Finance Twin","profession":"Financial Operations"}).json()
+        content="Fictional Cedarline sample. Match INV-204 for NGN 125000. Flag unmatched NGN 15000 and bank fee NGN 2500 for human review."
+        created=self.client.post("/api/knowledge",json={"representative_id":rep["id"],"title":"Cedarline synthetic reconciliation","content":content})
+        self.assertEqual(created.status_code,201,created.text)
+        self.assertEqual(created.json()["state"],"PENDING_OWNER_REVIEW")
+        self.assertEqual(created.json()["content"],content)
+        self.assertEqual(self.client.get("/api/knowledge").json()[0]["state"],"PENDING_OWNER_REVIEW")
+        blocked=self.client.post("/api/tasks",json={"representative_id":rep["id"],"task_type":"reconciliation_checklist","request_text":"Prepare checklist"})
+        self.assertEqual(blocked.status_code,409)
+        approved=self.client.post("/api/knowledge/"+created.json()["id"]+"/approve",json={})
+        self.assertEqual(approved.status_code,200,approved.text)
+        task=self.client.post("/api/tasks",json={"representative_id":rep["id"],"task_type":"reconciliation_checklist","request_text":"Prepare checklist"})
+        self.assertEqual(task.status_code,201,task.text)
+        self.assertEqual(task.json()["source_refs"][0]["title"],"Cedarline synthetic reconciliation")
+        listed=self.client.get("/api/tasks").json()[0]
+        self.assertEqual(listed["source_refs"][0]["id"],created.json()["id"])
+        self.assertFalse(task.json()["ai_model_invoked"])
+        self.assertFalse(task.json()["external_action_performed"])
+
+    def test_custom_synthetic_knowledge_requires_title_and_content_together(self):
+        self.demo_session()
+        rep=self.client.post("/api/representatives",json={"label":"Synthetic Finance Twin","profession":"Financial Operations"}).json()
+        missing_content=self.client.post("/api/knowledge",json={"representative_id":rep["id"],"title":"Only a title"})
+        missing_title=self.client.post("/api/knowledge",json={"representative_id":rep["id"],"content":"This is a sufficiently long synthetic content sample."})
+        self.assertEqual(missing_content.status_code,422)
+        self.assertEqual(missing_title.status_code,422)
+
+    def test_builtin_month_end_fixture_uses_supported_identifier(self):
+        self.demo_session()
+        rep=self.client.post("/api/representatives",json={"label":"Synthetic Finance Twin","profession":"Financial Operations"}).json()
+        source=self.client.post("/api/knowledge",json={"representative_id":rep["id"],"fixture_id":"month_end"})
+        self.assertEqual(source.status_code,201,source.text)
+        self.assertEqual(source.json()["title"],"Month-end reconciliation procedure")
+
     def test_cross_site_state_change_is_rejected(self):
         response=self.client.post("/api/demo/session",json={},headers={"sec-fetch-site":"cross-site"})
         self.assertEqual(response.status_code,403)
