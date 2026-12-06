@@ -279,9 +279,10 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.page.get_by_text("Temporary demo records you submit are stored server-side.").wait_for()
         end_button = self.page.get_by_role("button", name="End preview and delete synthetic data")
         self.assertTrue(end_button.is_visible())
+        self.page.get_by_text("Temporary synthetic-only session active", exact=False).wait_for()
         end_button.click()
-        self.assertIn("Preview ended. Start a new preview", self.page.locator("#demo-status").inner_text())
-        self.assertTrue(self.page.get_by_text("Temporary synthetic records were deleted.").count())
+        self.page.get_by_text("Preview ended. Start a new preview", exact=False).wait_for()
+        self.page.get_by_text("Temporary synthetic records were deleted.", exact=False).wait_for()
         self.assertTrue(self.page.locator("#create-rep").is_disabled())
 
 
