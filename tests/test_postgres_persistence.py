@@ -244,5 +244,6 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             count = runtime.execute("SELECT COUNT(*) AS n FROM evidence WHERE owner_id=?", (owner_id,)).fetchone()["n"]
         self.assertEqual(count, 24)
 
-    if __name__ == "__main__":
+
+if __name__ == "__main__":
     unittest.main(verbosity=2)

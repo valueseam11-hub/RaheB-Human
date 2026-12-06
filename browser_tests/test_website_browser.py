@@ -284,5 +284,6 @@ class WebsiteBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.get_by_text("Temporary synthetic records were deleted.").count())
         self.assertTrue(self.page.locator("#create-rep").is_disabled())
 
-    if __name__ == "__main__":
+
+if __name__ == "__main__":
     unittest.main(verbosity=2)
