@@ -45,8 +45,28 @@ async def security_headers_and_origin_guard(request:Request,call_next):
             return JSONResponse({"detail":"Cross-site state-changing requests are not accepted."},status_code=403)
         if origin:
             from urllib.parse import urlsplit
-            parsed=urlsplit(origin);target=urlsplit(str(request.base_url))
-            if (parsed.scheme,parsed.netloc)!=(target.scheme,target.netloc):
+            # Railway terminates public TLS before forwarding traffic to the
+            # container. request.base_url can therefore report http internally
+            # while the browser correctly sends an https Origin. Validate the
+            # browser-supplied authority against the incoming Host header rather
+            # than comparing schemes across the proxy boundary.
+            try:
+                parsed=urlsplit(origin)
+                request_host=request.headers.get("host","").strip()
+                valid_origin=(
+                    parsed.scheme in {"http","https"}
+                    and bool(parsed.netloc)
+                    and not parsed.username
+                    and not parsed.password
+                    and parsed.path==""
+                    and not parsed.query
+                    and not parsed.fragment
+                    and bool(request_host)
+                    and parsed.netloc.casefold()==request_host.casefold()
+                )
+            except ValueError:
+                valid_origin=False
+            if not valid_origin:
                 from fastapi.responses import JSONResponse
                 return JSONResponse({"detail":"Cross-origin state-changing requests are not accepted."},status_code=403)
     response=await call_next(request)
