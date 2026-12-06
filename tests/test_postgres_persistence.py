@@ -210,6 +210,40 @@ class PostgreSQLPersistenceTests(unittest.TestCase):
             visible = runtime.execute("SELECT id FROM representatives").fetchall()
             self.assertEqual([row["id"] for row in visible], [rep_b])
 
+    def test_current_runtime_role_can_forge_custom_owner_context_known_gap(self):
+        """Demonstrate why the current custom-GUC RLS context is not a trust boundary.
+
+        This is an intentionally passing proof of the current weakness. When a
+        protected-context migration is implemented, replace this expectation
+        with the opposite assertion: forged context must expose zero rows.
+        """
+        import uuid
+
+        owner_a, owner_b = str(uuid.uuid4()), str(uuid.uuid4())
+        rep_a, rep_b = str(uuid.uuid4()), str(uuid.uuid4())
+        now = api.iso_now()
+        with api.db(migration=True) as admin:
+            for owner_id, rep_id, suffix in (
+                (owner_a, rep_a, "context-a"),
+                (owner_b, rep_b, "context-b"),
+            ):
+                admin.execute(
+                    "INSERT INTO users(id,email,password_hash,created_at,disabled) VALUES(?,?,?,?,?)",
+                    (owner_id, f"{suffix}-{owner_id}@example.test", "test-only", now, 0),
+                )
+                admin.execute(
+                    "INSERT INTO representatives(id,owner_id,label,profession,version,state,ai_disclosure,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (rep_id, owner_id, suffix, "Test", 1, "DRAFT", "AI representative", now),
+                )
+
+        # A connection initially scoped as owner A can set the same custom GUC
+        # to owner B. The database then returns B's row. This is the known gap.
+        with api.db(owner_a) as runtime:
+            runtime.execute("SELECT set_config('raheb.owner_id', ?, true)", (owner_b,))
+            visible = runtime.execute("SELECT id FROM representatives").fetchall()
+
+        self.assertEqual([row["id"] for row in visible], [rep_b])
+
     @classmethod
     def tearDownClass(cls):
         if getattr(api, "DATABASE_URL", None):
